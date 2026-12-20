@@ -1,0 +1,67 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+.env
+.env.local
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Model artifacts (do not commit large checkpoints)
+ai/checkpoints/
+ai/experiments/*/checkpoints/
+*.pt
+*.pth
+*.bin
+*.safetensors
+ai/datasets/raw/
+ai/datasets/processed/
+*.arrow
+*.parquet
+
+# Node / Frontend
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/.env*.local
+frontend/dist/
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/
+
+# Coverage
+htmlcov/
+.coverage
+coverage.xml
+
+# Temporary
+tmp/
+temp/
+*.tmp
+
+# Python virtual environments
+.venv/
+
+
+# Secrets and credentials
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+
