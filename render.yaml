@@ -1,0 +1,46 @@
+services:
+  - type: web
+    name: jojo-ai-backend
+    runtime: python
+    region: frankfurt
+    plan: free
+
+    buildCommand: pip install --upgrade pip && pip install -r backend/requirements.txt
+
+    startCommand: cd backend && uvicorn app.main:app --host 0.0.0.0 --port $PORT
+
+    healthCheckPath: /health
+
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.14.10
+
+      - key: PYTHONPATH
+        value: backend
+
+      - key: ENVIRONMENT
+        value: production
+
+      # Supabase configuration
+      - key: SUPABASE_URL
+        sync: false
+
+      - key: SUPABASE_ANON_KEY
+        sync: false
+
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+
+      # ElevenLabs configuration
+      - key: ELEVENLABS_API_KEY
+        sync: false
+
+      - key: ELEVENLABS_VOICE_ID
+        value: JBFqnCBsd6RMkjVDRZzb
+
+      - key: ELEVENLABS_MODEL_ID
+        value: eleven_flash_v2_5
+
+      # Allow the deployed Vercel frontend
+      - key: CORS_ORIGINS
+        value: '["https://jojo-ai-nu.vercel.app"]'

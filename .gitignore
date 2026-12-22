@@ -1,4 +1,6 @@
+# ==================================================
 # Python
+# ==================================================
 __pycache__/
 *.py[cod]
 *$py.class
@@ -10,24 +12,50 @@ venv/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.pytype/
+.tox/
+.nox/
 
+# ==================================================
 # Environment files and secrets
+# ==================================================
 .env
 .env.*
 !.env.example
 *.pem
 *.key
+*.p12
+*.pfx
 secrets/
+credentials/
+service-account*.json
 
-# Model checkpoints and weights
+# ==================================================
+# Model checkpoints, weights and artifacts
+# ==================================================
 *.pt
 *.pth
 *.bin
 *.safetensors
+*.onnx
+*.ckpt
+*.model
+*.tflite
+
 ai/checkpoints/
 ai/experiments/*/checkpoints/
+ai/experiments/*/tokenizer/
 
+# Keep experiment source/configuration, ignore generated runs
+ai/experiments/backup_before_packed_test/
+ai/experiments/latest_backup_before_oasst1/
+ai/experiments/runs/
+ai/experiments/*/logs/
+ai/experiments/*/events.out.tfevents.*
+
+# ==================================================
 # Training datasets
+# ==================================================
 ai/data/raw/
 ai/data/processed/
 ai/datasets/raw/
@@ -36,7 +64,10 @@ ai/datasets/processed/
 *.parquet
 *.jsonl
 
+# ==================================================
 # Node / Frontend
+# ==================================================
+node_modules/
 frontend/node_modules/
 frontend/.next/
 frontend/out/
@@ -45,7 +76,9 @@ frontend/.env*.local
 frontend/next-env.d.ts
 frontend/tsconfig.tsbuildinfo
 
+# ==================================================
 # Build artifacts
+# ==================================================
 dist/
 build/
 coverage/
@@ -53,18 +86,24 @@ htmlcov/
 .coverage
 coverage.xml
 
+# ==================================================
 # IDE / OS
+# ==================================================
 .idea/
 .vscode/
 *.swp
 .DS_Store
 Thumbs.db
+desktop.ini
 
+# ==================================================
 # Logs and temporary files
+# ==================================================
 *.log
 logs/
 tmp/
 temp/
 *.tmp
 *.backup
+*.download
 build-error.txt

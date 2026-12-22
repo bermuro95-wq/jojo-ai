@@ -16,6 +16,8 @@ from app.api import (
     voice,
 )
 from app.core.config import settings
+from app.core.model_artifacts import ensure_model_artifacts
+
 
 app = FastAPI(
     title="JOJO AI API",
@@ -53,7 +55,10 @@ app.include_router(voice.router, prefix="/api/v1", tags=["Voice"])
 async def startup():
     print("JOJO AI Backend starting...")
     print(f"Environment: {settings.ENVIRONMENT}")
-    # Model loading can be deferred to first request or done here if checkpoint exists
+
+    ensure_model_artifacts()
+
+    print("JOJO model artifacts are ready.")
 
 
 @app.on_event("shutdown")
