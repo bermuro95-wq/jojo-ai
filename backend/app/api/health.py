@@ -1,6 +1,6 @@
-
 """JOJO AI backend health and readiness checks."""
 
+import logging
 from datetime import datetime, timezone
 
 import httpx
@@ -8,6 +8,8 @@ from fastapi import APIRouter
 
 from app.core.config import settings
 from app.services.inference import get_generator
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -39,7 +41,7 @@ def _model_status():
 
 
 async def _check_supabase():
-    """Check Supabase Auth API reachability."""
+    """Check Supabase Auth API reachability safely."""
 
     if not settings.SUPABASE_URL or not settings.SUPABASE_ANON_KEY:
         return {
@@ -58,13 +60,19 @@ async def _check_supabase():
     }
 
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
+        async with httpx.AsyncClient(timeout=10.0) as client:
             response = await client.get(
                 url,
                 headers=headers,
             )
 
         reachable = 200 <= response.status_code < 300
+
+        if not reachable:
+            logger.error(
+                "Supabase Auth health check returned HTTP %s.",
+                response.status_code,
+            )
 
         return {
             "configured": True,
@@ -76,14 +84,22 @@ async def _check_supabase():
             "http_status": response.status_code,
         }
 
-    except httpx.TimeoutException:
+    except httpx.TimeoutException as exc:
+        logger.exception(
+            "Supabase Auth health check timed out (%s).",
+            type(exc).__name__,
+        )
         return {
             "configured": True,
             "reachable": False,
             "status": "timeout",
         }
 
-    except httpx.RequestError:
+    except httpx.RequestError as exc:
+        logger.exception(
+            "Supabase Auth connection failed (%s).",
+            type(exc).__name__,
+        )
         return {
             "configured": True,
             "reachable": False,
