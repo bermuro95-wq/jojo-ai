@@ -1,17 +1,19 @@
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
-from typing import List, Optional
-from datetime import datetime
-import uuid
+from datetime import datetime, timezone
+from typing import Optional
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Response
+from pydantic import BaseModel, Field
+
+from app.core.auth import AuthenticatedUser, get_current_user
+from app.services.supabase import supabase
+
 
 router = APIRouter()
 
-# Demo in-memory store
-_store: dict = {}
-
 
 class ConversationCreate(BaseModel):
-    title: Optional[str] = "New conversation"
+    title: Optional[str] = Field(default="New conversation", max_length=200)
 
 
 class ConversationOut(BaseModel):
@@ -21,34 +23,103 @@ class ConversationOut(BaseModel):
     updated_at: str
 
 
-@router.get("/conversations", response_model=List[ConversationOut])
-async def list_conversations():
-    return list(_store.values())
+@router.get("/conversations", response_model=list[ConversationOut])
+async def list_conversations(
+    current: AuthenticatedUser = Depends(get_current_user),
+):
+    result = await supabase.request(
+        method="GET",
+        table="conversations",
+        access_token=current.access_token,
+        params={
+            "select": "id,title,created_at,updated_at",
+            "user_id": f"eq.{current.user['id']}",
+            "order": "updated_at.desc",
+        },
+    )
+
+    return result or []
 
 
-@router.post("/conversations", response_model=ConversationOut)
-async def create_conversation(body: ConversationCreate):
-    now = datetime.utcnow().isoformat() + "Z"
-    conv = {
-        "id": str(uuid.uuid4()),
-        "title": body.title or "New conversation",
+@router.post("/conversations", response_model=ConversationOut, status_code=201)
+async def create_conversation(
+    body: ConversationCreate,
+    current: AuthenticatedUser = Depends(get_current_user),
+):
+    now = datetime.now(timezone.utc).isoformat()
+
+    payload = {
+        "user_id": current.user["id"],
+        "title": (body.title or "New conversation").strip() or "New conversation",
         "created_at": now,
         "updated_at": now,
     }
-    _store[conv["id"]] = conv
-    return conv
+
+    result = await supabase.request(
+        method="POST",
+        table="conversations",
+        access_token=current.access_token,
+        params={"select": "id,title,created_at,updated_at"},
+        json_body=payload,
+        prefer="return=representation",
+    )
+
+    if not result:
+        raise HTTPException(status_code=502, detail="Conversation could not be created.")
+
+    return result[0]
 
 
-@router.get("/conversations/{conversation_id}")
-async def get_conversation(conversation_id: str):
-    if conversation_id not in _store:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    return _store[conversation_id]
+@router.get("/conversations/{conversation_id}", response_model=ConversationOut)
+async def get_conversation(
+    conversation_id: str,
+    current: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        UUID(conversation_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid conversation ID.")
+
+    result = await supabase.request(
+        method="GET",
+        table="conversations",
+        access_token=current.access_token,
+        params={
+            "select": "id,title,created_at,updated_at",
+            "id": f"eq.{conversation_id}",
+            "user_id": f"eq.{current.user['id']}",
+            "limit": "1",
+        },
+    )
+
+    if not result:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+
+    return result[0]
 
 
-@router.delete("/conversations/{conversation_id}")
-async def delete_conversation(conversation_id: str):
-    if conversation_id not in _store:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    del _store[conversation_id]
-    return {"status": "deleted", "id": conversation_id}
+@router.delete("/conversations/{conversation_id}", status_code=204)
+async def delete_conversation(
+    conversation_id: str,
+    current: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        UUID(conversation_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid conversation ID.")
+
+    result = await supabase.request(
+        method="DELETE",
+        table="conversations",
+        access_token=current.access_token,
+        params={
+            "id": f"eq.{conversation_id}",
+            "user_id": f"eq.{current.user['id']}",
+        },
+        prefer="return=representation",
+    )
+
+    if not result:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+
+    return Response(status_code=204)

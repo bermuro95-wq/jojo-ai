@@ -5,33 +5,53 @@ __pycache__/
 *.so
 .Python
 venv/
-.env
-.env.local
+.venv/
 *.egg-info/
-dist/
-build/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 
-# Model artifacts (do not commit large checkpoints)
-ai/checkpoints/
-ai/experiments/*/checkpoints/
+# Environment files and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+
+# Model checkpoints and weights
 *.pt
 *.pth
 *.bin
 *.safetensors
+ai/checkpoints/
+ai/experiments/*/checkpoints/
+
+# Training datasets
+ai/data/raw/
+ai/data/processed/
 ai/datasets/raw/
 ai/datasets/processed/
 *.arrow
 *.parquet
+*.jsonl
 
 # Node / Frontend
 frontend/node_modules/
 frontend/.next/
 frontend/out/
-frontend/.env*.local
 frontend/dist/
+frontend/.env*.local
+frontend/next-env.d.ts
+frontend/tsconfig.tsbuildinfo
+
+# Build artifacts
+dist/
+build/
+coverage/
+htmlcov/
+.coverage
+coverage.xml
 
 # IDE / OS
 .idea/
@@ -40,28 +60,11 @@ frontend/dist/
 .DS_Store
 Thumbs.db
 
-# Logs
+# Logs and temporary files
 *.log
 logs/
-
-# Coverage
-htmlcov/
-.coverage
-coverage.xml
-
-# Temporary
 tmp/
 temp/
 *.tmp
-
-# Python virtual environments
-.venv/
-
-
-# Secrets and credentials
-.env.*
-!.env.example
-*.pem
-*.key
-secrets/
-
+*.backup
+build-error.txt

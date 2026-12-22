@@ -1,0 +1,23 @@
+model:
+  vocab_size: 8000
+  n_positions: 128
+  n_embd: 128
+  n_layer: 3
+  n_head: 4
+  n_inner: 512
+
+training:
+  batch_size: 4
+  learning_rate: 0.0003
+  weight_decay: 0.1
+  max_steps: 500
+  warmup_steps: 25
+  grad_clip: 1.0
+  eval_every: 100
+  save_every: 100
+  max_length: 128
+
+data:
+  path: null
+  validation_path: null
+  validation_ratio: 0.1

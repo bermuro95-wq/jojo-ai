@@ -1,3 +1,4 @@
+
 """
 JOJO AI — FastAPI Backend
 """
@@ -5,12 +6,23 @@ JOJO AI — FastAPI Backend
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import chat, conversations, memories, models, health, documents
+from app.api import (
+    chat,
+    conversations,
+    memories,
+    models,
+    health,
+    documents,
+    voice,
+)
 from app.core.config import settings
 
 app = FastAPI(
     title="JOJO AI API",
-    description="Independent Conversational AI Platform — JOJO's own model inference & services",
+    description=(
+        "Independent Conversational AI Platform — "
+        "JOJO's own model inference & services"
+    ),
     version="0.1.0",
     docs_url="/docs",
     redoc_url="/redoc",
@@ -26,10 +38,15 @@ app.add_middleware(
 
 app.include_router(health.router, tags=["Health"])
 app.include_router(chat.router, prefix="/api/v1", tags=["Chat"])
-app.include_router(conversations.router, prefix="/api/v1", tags=["Conversations"])
+app.include_router(
+    conversations.router, prefix="/api/v1", tags=["Conversations"]
+)
 app.include_router(memories.router, prefix="/api/v1", tags=["Memories"])
 app.include_router(models.router, prefix="/api/v1", tags=["Models"])
-app.include_router(documents.router, prefix="/api/v1", tags=["Documents"])
+app.include_router(
+    documents.router, prefix="/api/v1", tags=["Documents"]
+)
+app.include_router(voice.router, prefix="/api/v1", tags=["Voice"])
 
 
 @app.on_event("startup")

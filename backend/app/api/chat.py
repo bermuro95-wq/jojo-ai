@@ -1,22 +1,38 @@
-from fastapi import APIRouter, HTTPException
+"""JOJO chat API with authenticated Supabase persistence."""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone
+from typing import Literal
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
-from typing import Optional, List
-import uuid
-from datetime import datetime
+
+from app.core.auth import AuthenticatedUser, get_current_user
+from app.services.inference import (
+    InferenceUnavailableError,
+    get_generator,
+)
+from app.services.supabase import supabase
+
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
 
 class ChatMessage(BaseModel):
-    role: str = Field(..., pattern="^(user|assistant|system)$")
-    content: str
+    role: Literal["user", "assistant", "system"]
+    content: str = Field(min_length=1)
 
 
 class ChatRequest(BaseModel):
-    messages: List[ChatMessage]
-    conversation_id: Optional[str] = None
-    max_tokens: int = 64
-    temperature: float = 0.8
+    messages: list[ChatMessage] = Field(min_length=1)
+    conversation_id: UUID | None = None
+    max_tokens: int = Field(default=64, ge=1, le=256)
+    temperature: float = Field(default=0.8, gt=0.0, le=2.0)
     stream: bool = False
 
 
@@ -28,57 +44,223 @@ class ChatResponse(BaseModel):
     created_at: str
 
 
-# In-memory store for demo when DB is not connected
-_conversations: dict = {}
+def _build_conversation_prompt(messages: list[ChatMessage]) -> str:
+    """Build a prompt matching JOJO's conversation-training format."""
+
+    lines: list[str] = []
+
+    for message in messages:
+        if message.role == "system":
+            continue
+
+        if message.role == "user":
+            lines.append(f"\nUser: {message.content}")
+        elif message.role == "assistant":
+            lines.append(f"\nAssistant: {message.content}")
+
+    if not lines or messages[-1].role != "user":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The last message must be from the user.",
+        )
+
+    return "".join(lines) + "\nAssistant: "
 
 
-@router.post("/chat", response_model=ChatResponse)
-async def chat(request: ChatRequest):
-    """
-    Generate a response using JOJO's own model.
-    When a real checkpoint is available the inference service is called.
-    Until then a clear placeholder response is returned (never claimed as model output).
-    """
-    if not request.messages:
-        raise HTTPException(status_code=400, detail="messages required")
+async def _get_or_create_conversation(
+    conversation_id: UUID | None,
+    current: AuthenticatedUser,
+    first_message: str,
+) -> str:
+    """Verify conversation ownership or create a new conversation."""
 
-    last_user = next((m for m in reversed(request.messages) if m.role == "user"), None)
-    if not last_user:
-        raise HTTPException(status_code=400, detail="No user message found")
+    user_id = current.user["id"]
 
-    conversation_id = request.conversation_id or str(uuid.uuid4())
+    if conversation_id is not None:
+        rows = await supabase.request(
+            method="GET",
+            table="conversations",
+            access_token=current.access_token,
+            params={
+                "id": f"eq.{conversation_id}",
+                "user_id": f"eq.{user_id}",
+                "select": "id",
+                "limit": "1",
+            },
+        )
 
-    # --- Real inference path (activate when checkpoint exists) ---
-    # from app.services.inference import get_generator
-    # generator = get_generator()
-    # if generator:
-    #     result = generator.generate(last_user.content, max_new_tokens=request.max_tokens, temperature=request.temperature)
-    #     reply_text = result["generated"]
-    # else:
-    #     reply_text = (
-    #         "[JOJO] Model checkpoint not loaded yet. "
-    #         "Train a model with `python -m training.train` and set JOJO_CHECKPOINT_PATH."
-    #     )
+        if not rows:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Conversation not found.",
+            )
 
-    reply_text = (
-        f"[JOJO Mini — experimental] I received: \"{last_user.content[:200]}\". "
-        "The independent Transformer is implemented and ready for training. "
-        "Run the training script to produce a checkpoint, then restart the backend "
-        "with JOJO_CHECKPOINT_PATH set. This reply is a system message, not model generation."
+        return str(rows[0]["id"])
+
+    title = " ".join(first_message.split())[:60] or "New conversation"
+
+    rows = await supabase.request(
+        method="POST",
+        table="conversations",
+        access_token=current.access_token,
+        json_body={
+            "user_id": user_id,
+            "title": title,
+        },
+        prefer="return=representation",
     )
 
-    response = ChatResponse(
-        id=str(uuid.uuid4()),
+    if not rows:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not create conversation.",
+        )
+
+    return str(rows[0]["id"])
+
+
+async def _save_message(
+    *,
+    conversation_id: str,
+    user_id: str,
+    role: Literal["user", "assistant"],
+    content: str,
+    model_version: str | None,
+    current: AuthenticatedUser,
+) -> dict:
+    """Persist a message using the authenticated Supabase session."""
+
+    rows = await supabase.request(
+        method="POST",
+        table="messages",
+        access_token=current.access_token,
+        json_body={
+            "conversation_id": conversation_id,
+            "user_id": user_id,
+            "role": role,
+            "content": content,
+            "model_version": model_version,
+        },
+        prefer="return=representation",
+    )
+
+    if not rows:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Could not save {role} message.",
+        )
+
+    return rows[0]
+
+
+@router.post(
+    "/chat",
+    response_model=ChatResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def chat(
+    request: ChatRequest,
+    current: AuthenticatedUser = Depends(get_current_user),
+) -> ChatResponse:
+    """Generate and persist a JOJO assistant response."""
+
+    if request.stream:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Streaming is not supported yet.",
+        )
+
+    user_messages = [
+        message for message in request.messages
+        if message.role == "user"
+    ]
+
+    if not user_messages:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="At least one user message is required.",
+        )
+
+    user_id = current.user["id"]
+    latest_user_message = user_messages[-1].content
+
+    prompt = _build_conversation_prompt(request.messages)
+
+    # Verify or create the conversation before generating a response.
+    conversation_id = await _get_or_create_conversation(
+        conversation_id=request.conversation_id,
+        current=current,
+        first_message=latest_user_message,
+    )
+
+    # Save the latest user message.
+    await _save_message(
         conversation_id=conversation_id,
-        message=ChatMessage(role="assistant", content=reply_text),
-        model="jojo-mini",
-        created_at=datetime.utcnow().isoformat() + "Z",
+        user_id=user_id,
+        role="user",
+        content=latest_user_message,
+        model_version=None,
+        current=current,
     )
 
-    # Store simply for demo
-    if conversation_id not in _conversations:
-        _conversations[conversation_id] = []
-    _conversations[conversation_id].extend(request.messages)
-    _conversations[conversation_id].append(response.message)
+    # Generate the assistant response.
+    try:
+        generator = get_generator()
 
-    return response
+        result = generator.generate(
+            prompt=prompt,
+            max_new_tokens=request.max_tokens,
+            temperature=request.temperature,
+        )
+
+        generated_text = result.get("generated", "").strip()
+        model_name = result.get("model", "jojo-mini")
+
+        if not generated_text:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="JOJO generated an empty response.",
+            )
+
+    except InferenceUnavailableError as exc:
+        logger.exception("JOJO inference is unavailable.")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+    except HTTPException:
+        raise
+
+    except Exception as exc:
+        logger.exception("JOJO generation failed.")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="JOJO could not generate a response.",
+        ) from exc
+
+    # Save the assistant response.
+    assistant_row = await _save_message(
+        conversation_id=conversation_id,
+        user_id=user_id,
+        role="assistant",
+        content=generated_text,
+        model_version="jojo-mini",
+        current=current,
+    )
+
+    created_at = assistant_row.get("created_at")
+
+    if not created_at:
+        created_at = datetime.now(timezone.utc).isoformat()
+
+    return ChatResponse(
+        id=str(assistant_row.get("id") or uuid4()),
+        conversation_id=conversation_id,
+        message=ChatMessage(
+            role="assistant",
+            content=generated_text,
+        ),
+        model=model_name,
+        created_at=created_at,
+    )

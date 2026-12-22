@@ -1,31 +1,43 @@
-from pydantic_settings import BaseSettings
-from typing import List
+﻿
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+BACKEND_DIR = Path(__file__).resolve().parents[2]
 
 
 class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=BACKEND_DIR / ".env",
+        env_file_encoding="utf-8",
+        case_sensitive=True,
+        extra="ignore",
+    )
+
     ENVIRONMENT: str = "development"
     API_V1_PREFIX: str = "/api/v1"
 
-    # CORS
-    CORS_ORIGINS: List[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
+    CORS_ORIGINS: list[str] = [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ]
 
-    # Supabase (fill when available)
     SUPABASE_URL: str = ""
     SUPABASE_ANON_KEY: str = ""
-    SUPABASE_SERVICE_ROLE_KEY: str = ""  # NEVER expose to frontend
+    SUPABASE_SERVICE_ROLE_KEY: str = ""
 
-    # JOJO Model
     JOJO_CHECKPOINT_PATH: str = "../ai/experiments/latest/checkpoints/latest.pt"
     JOJO_TOKENIZER_PATH: str = "../ai/experiments/latest/tokenizer"
     JOJO_MAX_NEW_TOKENS: int = 64
     JOJO_TEMPERATURE: float = 0.8
 
-    # Security
-    RATE_LIMIT_PER_MINUTE: int = 60
+    # ElevenLabs voice configuration
+    ELEVENLABS_API_KEY: str = ""
+    ELEVENLABS_VOICE_ID: str = "JBFqnCBsd6RMkjVDRZzb"
+    ELEVENLABS_MODEL_ID: str = "eleven_flash_v2_5"
+    ELEVENLABS_OUTPUT_FORMAT: str = "mp3_44100_128"
 
-    class Config:
-        env_file = ".env"
-        case_sensitive = True
+    RATE_LIMIT_PER_MINUTE: int = 60
 
 
 settings = Settings()

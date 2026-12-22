@@ -1,13 +1,11 @@
-"""
-JOJO Training Engine
+"""JOJO Mini training pipeline.
 
 Supports:
-- Dataset loading & basic cleaning
-- Tokenizer training or loading
-- Model initialization from random weights
-- AdamW + gradient clipping + LR schedule
-- Checkpoint save / resume
-- Logging of train/val loss and perplexity
+- Ordinary text pretraining (WikiText).
+- Structured conversational training (OASST1).
+- Assistant-only loss masking through ConversationDataset.
+- Separate validation data.
+- Compatible model-weight initialization from checkpoints.
 """
 
 from __future__ import annotations
@@ -15,323 +13,1366 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import random
+import shutil
+import sys
 import time
-from datetime import datetime
+
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import torch
-import torch.nn as nn
-from torch.utils.data import DataLoader, Dataset
-from tqdm import tqdm
 import yaml
 
-# Allow running as module or script
-import sys
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-from architecture.model import JojoConfig, JojoLMHeadModel
-from tokenizer.jojo_tokenizer import JojoTokenizer
+from torch.utils.data import ConcatDataset, DataLoader
+from tqdm import tqdm
 
 
-class TextDataset(Dataset):
-    def __init__(self, texts: list[str], tokenizer: JojoTokenizer, max_length: int = 256):
-        self.tokenizer = tokenizer
-        self.max_length = max_length
-        self.examples = []
+# ============================================================
+# PROJECT PATHS
+# ============================================================
 
-        for text in texts:
-            encoded = tokenizer.encode(
-                text,
-                add_special_tokens=True,
-                max_length=max_length,
-                padding=True,
-                truncation=True,
-            )
-            self.examples.append({
-                "input_ids": encoded["input_ids"][0],
-                "attention_mask": encoded["attention_mask"][0],
-            })
+AI_DIR = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = AI_DIR.parent
 
-    def __len__(self):
-        return len(self.examples)
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-    def __getitem__(self, idx):
-        item = self.examples[idx]
-        return {
-            "input_ids": torch.tensor(item["input_ids"], dtype=torch.long),
-            "attention_mask": torch.tensor(item["attention_mask"], dtype=torch.long),
-            "labels": torch.tensor(item["input_ids"], dtype=torch.long),
-        }
 
+# ============================================================
+# JOJO IMPORTS
+# ============================================================
+
+from ai.architecture.model import JojoConfig, JojoLMHeadModel
+from ai.tokenizer.jojo_tokenizer import JojoTokenizer
+
+from ai.training.sequence_dataset import (
+    ARTICLE_HEADING,
+    ConversationDataset,
+    PackedTextDataset,
+    reconstruct_wikitext_articles,
+)
+
+
+SUPPORTED_EXTENSIONS = {".txt", ".md", ".jsonl"}
+
+
+# ============================================================
+# DATA CLEANING
+# ============================================================
 
 def clean_text(text: str) -> str:
-    text = text.strip()
-    # Basic cleaning — extend as needed
-    text = " ".join(text.split())
-    return text
+    """Normalize whitespace without changing the language."""
+
+    return " ".join(text.strip().split())
 
 
-def load_sample_dataset(max_samples: int = 500) -> list[str]:
+def normalize_conversation(
+    messages: Any,
+) -> list[dict[str, str]]:
+    """Validate and normalize structured conversation messages."""
+
+    if not isinstance(messages, list):
+        return []
+
+    normalized = []
+
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+
+        role = message.get("role")
+        content = message.get("content")
+
+        if not isinstance(role, str):
+            continue
+
+        if not isinstance(content, str):
+            continue
+
+        role = role.strip().lower()
+        content = content.strip()
+
+        if not role or not content:
+            continue
+
+        normalized.append(
+            {
+                "role": role,
+                "content": content,
+            }
+        )
+
+    return normalized
+
+
+def serialize_conversation(
+    conversation: list[dict[str, str]],
+) -> str:
+    """Create role-labelled text for tokenizer training."""
+
+    parts = []
+
+    for message in conversation:
+        role = message["role"].capitalize()
+        content = clean_text(message["content"])
+
+        if content:
+            parts.append(f"{role}: {content}")
+
+    return "\n".join(parts)
+
+
+# ============================================================
+# DATA LOADING
+# ============================================================
+
+def load_training_data(
+    data_path: str | Path,
+) -> tuple[list[str], list[list[dict[str, str]]]]:
     """
-    Tiny public-domain style sample for smoke testing.
-    Replace with proper licensed datasets (e.g. TinyStories, Project Gutenberg extracts).
+    Load ordinary documents and structured conversations.
+
+    JSONL records with a messages array are treated as
+    structured conversations. Flattened text is only used
+    when structured messages are unavailable.
     """
-    samples = [
-        "Once upon a time there was a little girl who lived in a village near the forest.",
-        "She had a red riding hood and loved to visit her grandmother.",
-        "The wolf was hungry and waited near the path.",
-        "Science is the systematic study of the structure and behavior of the physical and natural world.",
-        "Mathematics is the abstract science of number, quantity, and space.",
-        "The quick brown fox jumps over the lazy dog.",
-        "Artificial intelligence is the simulation of human intelligence by machines.",
-        "A transformer is a neural network architecture based on self-attention.",
-        "Language models predict the next token given previous context.",
-        "JOJO is an independent conversational artificial intelligence platform.",
-        "Training from random initialization builds true ownership of the model weights.",
-        "Persistent memory stores user preferences and important facts separately from the model.",
-        "Ethiopian languages such as Amharic use the Ge'ez script and require careful tokenization.",
-        "Good documentation and reproducible experiments are essential for research.",
-        "Gradient descent optimizes the parameters of neural networks.",
-        "Cross entropy measures the difference between predicted and true distributions.",
-        "Attention allows the model to focus on relevant parts of the input sequence.",
-        "Layer normalization stabilizes training of deep networks.",
-        "Residual connections help gradients flow through many layers.",
-        "The decoder only architecture generates text autoregressively.",
-    ]
-    # Duplicate and slightly vary to create a slightly larger toy set
-    expanded = []
-    for i in range(max_samples):
-        base = samples[i % len(samples)]
-        expanded.append(f"{base} Example number {i}.")
-    return expanded
+
+    path = Path(data_path).expanduser().resolve()
+
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Dataset path does not exist: {path}"
+        )
+
+    files = (
+        [path]
+        if path.is_file()
+        else sorted(
+            file
+            for file in path.rglob("*")
+            if file.is_file()
+            and file.suffix.lower() in SUPPORTED_EXTENSIONS
+        )
+    )
+
+    documents: list[str] = []
+    conversations: list[list[dict[str, str]]] = []
+
+    for file_path in files:
+        suffix = file_path.suffix.lower()
+
+        if suffix not in SUPPORTED_EXTENSIONS:
+            continue
+
+        print(f"Reading: {file_path.name}")
+
+        if suffix == ".txt":
+            with file_path.open(
+                "r",
+                encoding="utf-8-sig",
+            ) as file:
+                is_wikitext = any(
+                    ARTICLE_HEADING.match(line.strip())
+                    for line in file
+                )
+
+            if is_wikitext:
+                articles = reconstruct_wikitext_articles(
+                    file_path
+                )
+
+                print(
+                    f"Reconstructed WikiText articles: "
+                    f"{len(articles):,}"
+                )
+
+                documents.extend(articles)
+                continue
+
+        with file_path.open(
+            "r",
+            encoding="utf-8-sig",
+        ) as file:
+
+            if suffix == ".jsonl":
+                for line_number, line in enumerate(
+                    file,
+                    start=1,
+                ):
+                    if not line.strip():
+                        continue
+
+                    try:
+                        record = json.loads(line)
+
+                    except json.JSONDecodeError as exc:
+                        raise ValueError(
+                            f"Invalid JSONL in {file_path}, "
+                            f"line {line_number}."
+                        ) from exc
+
+                    if not isinstance(record, dict):
+                        continue
+
+                    messages = normalize_conversation(
+                        record.get("messages")
+                    )
+
+                    if messages:
+                        conversations.append(messages)
+                        continue
+
+                    text = record.get("text")
+
+                    if isinstance(text, str) and text.strip():
+                        documents.append(text.strip())
+
+            else:
+                for line in file:
+                    cleaned = clean_text(line)
+
+                    if cleaned:
+                        documents.append(cleaned)
+
+    # Deduplicate ordinary documents.
+    unique_documents = []
+    seen_documents = set()
+
+    for document in documents:
+        key = document.casefold()
+
+        if key not in seen_documents:
+            seen_documents.add(key)
+            unique_documents.append(document)
+
+    # Deduplicate conversations.
+    unique_conversations = []
+    seen_conversations = set()
+
+    for conversation in conversations:
+        key = json.dumps(
+            conversation,
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+
+        if key not in seen_conversations:
+            seen_conversations.add(key)
+            unique_conversations.append(conversation)
+
+    if len(unique_documents) + len(unique_conversations) < 2:
+        raise ValueError(
+            "At least two unique documents or conversations "
+            "are required."
+        )
+
+    return unique_documents, unique_conversations
 
 
-def get_cosine_schedule_with_warmup(optimizer, num_warmup_steps: int, num_training_steps: int):
+def split_records(
+    documents: list[str],
+    conversations: list[list[dict[str, str]]],
+    validation_ratio: float = 0.1,
+    seed: int = 42,
+):
+    """Split documents and conversations without mixing records."""
+
+    if not 0 < validation_ratio < 1:
+        raise ValueError(
+            "validation_ratio must be between 0 and 1."
+        )
+
+    records = (
+        [("text", item) for item in documents]
+        + [("conversation", item) for item in conversations]
+    )
+
+    if len(records) < 2:
+        raise ValueError(
+            "At least two records are required for splitting."
+        )
+
+    random.Random(seed).shuffle(records)
+
+    validation_size = max(
+        1,
+        int(len(records) * validation_ratio),
+    )
+
+    if validation_size >= len(records):
+        validation_size = len(records) - 1
+
+    validation_records = records[:validation_size]
+    training_records = records[validation_size:]
+
+    return training_records, validation_records
+
+
+def separate_records(records):
+    """Separate tagged records into documents and conversations."""
+
+    documents = []
+    conversations = []
+
+    for record_type, content in records:
+        if record_type == "text":
+            documents.append(content)
+        elif record_type == "conversation":
+            conversations.append(content)
+
+    return documents, conversations
+
+
+def load_dataset_pair(data_path: str | Path):
+    """Load a dataset and return its records in tagged form."""
+
+    documents, conversations = load_training_data(data_path)
+
+    records = (
+        [("text", item) for item in documents]
+        + [("conversation", item) for item in conversations]
+    )
+
+    return records
+
+
+# ============================================================
+# DATASET CONSTRUCTION
+# ============================================================
+
+def build_dataset(
+    documents: list[str],
+    conversations: list[list[dict[str, str]]],
+    tokenizer: JojoTokenizer,
+    max_length: int,
+):
+    """Build text, conversation, or combined training datasets."""
+
+    datasets = []
+
+    if documents:
+        datasets.append(
+            PackedTextDataset(
+                documents,
+                tokenizer,
+                max_length=max_length,
+            )
+        )
+
+    if conversations:
+        datasets.append(
+            ConversationDataset(
+                conversations,
+                tokenizer,
+                max_length=max_length,
+            )
+        )
+
+    if not datasets:
+        raise ValueError(
+            "No usable training examples were found."
+        )
+
+    if len(datasets) == 1:
+        dataset = datasets[0]
+
+    else:
+        dataset = ConcatDataset(datasets)
+
+        dataset.total_tokens = sum(
+            item.total_tokens for item in datasets
+        )
+
+        dataset.total_target_tokens = sum(
+            getattr(item, "total_target_tokens", 0)
+            for item in datasets
+        )
+
+        dataset.total_sequences = sum(
+            len(item) for item in datasets
+        )
+
+    return dataset
+
+
+def get_tokenizer_training_texts(
+    documents: list[str],
+    conversations: list[list[dict[str, str]]],
+) -> list[str]:
+    """Prepare tokenizer training text from both data types."""
+
+    texts = list(documents)
+
+    for conversation in conversations:
+        serialized = serialize_conversation(conversation)
+
+        if serialized:
+            texts.append(serialized)
+
+    if not texts:
+        raise ValueError(
+            "No text is available for tokenizer training."
+        )
+
+    return texts
+
+
+# ============================================================
+# LEARNING RATE SCHEDULER
+# ============================================================
+
+def get_cosine_schedule_with_warmup(
+    optimizer,
+    num_warmup_steps: int,
+    num_training_steps: int,
+):
+    """Create a cosine learning-rate schedule."""
+
+    if num_training_steps < 1:
+        raise ValueError(
+            "num_training_steps must be positive."
+        )
+
+    if not 0 <= num_warmup_steps < num_training_steps:
+        raise ValueError(
+            "Warmup steps must be non-negative "
+            "and smaller than total training steps."
+        )
+
     def lr_lambda(current_step: int):
+
         if current_step < num_warmup_steps:
-            return float(current_step) / float(max(1, num_warmup_steps))
-        progress = float(current_step - num_warmup_steps) / float(max(1, num_training_steps - num_warmup_steps))
-        return max(0.0, 0.5 * (1.0 + math.cos(math.pi * progress)))
-    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+            return current_step / max(
+                1,
+                num_warmup_steps,
+            )
+
+        progress = (
+            current_step - num_warmup_steps
+        ) / max(
+            1,
+            num_training_steps - num_warmup_steps,
+        )
+
+        progress = min(
+            1.0,
+            max(0.0, progress),
+        )
+
+        return max(
+            0.0,
+            0.5 * (
+                1.0 + math.cos(math.pi * progress)
+            ),
+        )
+
+    return torch.optim.lr_scheduler.LambdaLR(
+        optimizer,
+        lr_lambda,
+    )
 
 
-def train(config_path: Optional[str] = None, steps: int = 100, resume: Optional[str] = None):
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+# ============================================================
+# EVALUATION
+# ============================================================
+
+def evaluate(
+    model: JojoLMHeadModel,
+    loader: DataLoader,
+    device: torch.device,
+):
+    """Evaluate the model without updating its weights."""
+
+    was_training = model.training
+    model.eval()
+
+    total_loss = 0.0
+    total_batches = 0
+
+    try:
+        with torch.inference_mode():
+
+            for batch in loader:
+                input_ids = batch["input_ids"].to(device)
+                attention_mask = batch["attention_mask"].to(device)
+                labels = batch["labels"].to(device)
+
+                outputs = model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    labels=labels,
+                )
+
+                loss = outputs["loss"]
+
+                if not torch.isfinite(loss):
+                    raise RuntimeError(
+                        "Non-finite validation loss detected."
+                    )
+
+                total_loss += loss.item()
+                total_batches += 1
+
+    finally:
+        model.train(was_training)
+
+    if total_batches == 0:
+        raise RuntimeError(
+            "Validation loader produced no batches."
+        )
+
+    average_loss = total_loss / total_batches
+
+    perplexity = math.exp(
+        min(average_loss, 20)
+    )
+
+    return average_loss, perplexity
+
+
+# ============================================================
+# CHECKPOINT MANAGEMENT
+# ============================================================
+
+def save_checkpoint(
+    path: Path,
+    step: int,
+    model: JojoLMHeadModel,
+    optimizer,
+    scheduler,
+    model_config: JojoConfig,
+    metrics: dict,
+    tokenizer_dir: Path,
+):
+    """Save a complete training checkpoint."""
+
+    checkpoint = {
+        "step": step,
+        "model": model.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "scheduler": scheduler.state_dict(),
+        "config": model_config.__dict__.copy(),
+        "metrics": metrics,
+        "tokenizer_dir": str(tokenizer_dir.resolve()),
+        "saved_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    temporary_path = path.with_suffix(".tmp")
+
+    torch.save(
+        checkpoint,
+        temporary_path,
+    )
+
+    temporary_path.replace(path)
+
+
+def publish_latest(
+    checkpoint_path: Path,
+    tokenizer_dir: Path,
+):
+    """Publish the latest checkpoint and matching tokenizer."""
+
+    latest_dir = AI_DIR / "experiments" / "latest"
+
+    latest_checkpoint_dir = latest_dir / "checkpoints"
+    latest_tokenizer_dir = latest_dir / "tokenizer"
+
+    latest_checkpoint_dir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    shutil.copy2(
+        checkpoint_path,
+        latest_checkpoint_dir / "latest.pt",
+    )
+
+    shutil.copytree(
+        tokenizer_dir,
+        latest_tokenizer_dir,
+        dirs_exist_ok=True,
+    )
+
+    print(
+        f"Published checkpoint: "
+        f"{latest_checkpoint_dir / 'latest.pt'}"
+    )
+
+    print(
+        f"Published tokenizer: {latest_tokenizer_dir}"
+    )
+
+
+# ============================================================
+# MAIN TRAINING FUNCTION
+# ============================================================
+
+def train(
+    config_path: Optional[str] = None,
+    steps: Optional[int] = None,
+    resume: Optional[str] = None,
+    data_path: Optional[str] = None,
+    validation_data_path: Optional[str] = None,
+):
+    """Train JOJO using real text or structured conversations."""
+
+    seed = 42
+
+    random.seed(seed)
+    torch.manual_seed(seed)
+
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    device = torch.device(
+        "cuda" if torch.cuda.is_available() else "cpu"
+    )
+
+    print("=" * 60)
+    print("JOJO AI TRAINING")
+    print("=" * 60)
     print(f"Device: {device}")
 
-    # Config
-    if config_path and Path(config_path).exists():
-        with open(config_path) as f:
-            cfg = yaml.safe_load(f)
-    else:
-        cfg = {
-            "model": {
-                "vocab_size": 8000,
-                "n_positions": 128,
-                "n_embd": 128,
-                "n_layer": 3,
-                "n_head": 4,
-                "n_inner": 512,
-            },
-            "training": {
-                "batch_size": 4,
-                "learning_rate": 3e-4,
-                "weight_decay": 0.1,
-                "max_steps": steps,
-                "warmup_steps": 10,
-                "grad_clip": 1.0,
-                "eval_every": 20,
-                "save_every": 50,
-                "max_length": 128,
-            },
-            "data": {
-                "max_samples": 200,
-            },
-        }
+    default_config = {
+        "model": {
+            "vocab_size": 8000,
+            "n_positions": 128,
+            "n_embd": 128,
+            "n_layer": 3,
+            "n_head": 4,
+            "n_inner": 512,
+        },
+        "training": {
+            "batch_size": 4,
+            "learning_rate": 3e-4,
+            "weight_decay": 0.1,
+            "max_steps": 100,
+            "warmup_steps": 10,
+            "grad_clip": 1.0,
+            "eval_every": 20,
+            "save_every": 50,
+            "max_length": 128,
+        },
+        "data": {
+            "path": None,
+            "validation_path": None,
+            "validation_ratio": 0.1,
+        },
+    }
 
-    model_cfg = JojoConfig(**cfg["model"])
+    cfg = default_config
+
+    if config_path:
+        config_file = Path(config_path)
+
+        if not config_file.is_file():
+            raise FileNotFoundError(
+                f"Configuration file not found: {config_file}"
+            )
+
+        with config_file.open(
+            "r",
+            encoding="utf-8",
+        ) as file:
+            loaded_config = yaml.safe_load(file) or {}
+
+        for section, values in loaded_config.items():
+
+            if (
+                section in cfg
+                and isinstance(values, dict)
+                and isinstance(cfg[section], dict)
+            ):
+                cfg[section].update(values)
+
+            else:
+                cfg[section] = values
+
     train_cfg = cfg["training"]
     data_cfg = cfg.get("data", {})
 
-    # Output dirs
-    run_id = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-    out_dir = Path("experiments") / f"jojo_mini_{run_id}"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    ckpt_dir = out_dir / "checkpoints"
-    ckpt_dir.mkdir(exist_ok=True)
-
-    # Data
-    print("Loading sample dataset (replace with real licensed data)...")
-    texts = load_sample_dataset(max_samples=data_cfg.get("max_samples", 200))
-    texts = [clean_text(t) for t in texts if clean_text(t)]
-
-    # Tokenizer
-    tok_path = out_dir / "tokenizer"
-    print("Training tokenizer...")
-    tokenizer = JojoTokenizer.train_from_iterator(
-        texts,
-        vocab_size=model_cfg.vocab_size,
-        max_length=train_cfg["max_length"],
-        show_progress=True,
+    total_steps = (
+        steps
+        if steps is not None
+        else train_cfg.get("max_steps", 100)
     )
-    tokenizer.save(tok_path)
-    model_cfg.vocab_size = tokenizer.vocab_size
-    model_cfg.pad_token_id = tokenizer.pad_token_id
-    model_cfg.bos_token_id = tokenizer.bos_token_id
-    model_cfg.eos_token_id = tokenizer.eos_token_id
 
-    # Split
-    split = int(0.9 * len(texts))
-    train_texts = texts[:split]
-    val_texts = texts[split:] or texts[:10]
+    if (
+        not isinstance(total_steps, int)
+        or isinstance(total_steps, bool)
+        or total_steps <= 0
+    ):
+        raise ValueError(
+            "Training steps must be a positive integer."
+        )
 
-    train_ds = TextDataset(train_texts, tokenizer, max_length=train_cfg["max_length"])
-    val_ds = TextDataset(val_texts, tokenizer, max_length=train_cfg["max_length"])
+    batch_size = int(train_cfg["batch_size"])
+    max_length = int(train_cfg["max_length"])
 
-    train_loader = DataLoader(train_ds, batch_size=train_cfg["batch_size"], shuffle=True, drop_last=True)
-    val_loader = DataLoader(val_ds, batch_size=train_cfg["batch_size"], shuffle=False)
+    if batch_size < 1 or max_length < 2:
+        raise ValueError(
+            "Invalid batch size or maximum sequence length."
+        )
 
-    # Model — random initialization
-    model = JojoLMHeadModel(model_cfg).to(device)
-    n_params = model.get_num_params(non_embedding=False)
-    print(f"JOJO Mini parameters: {n_params:,}")
+    dataset_location = (
+        data_path
+        or data_cfg.get("path")
+    )
+
+    validation_location = (
+        validation_data_path
+        or data_cfg.get("validation_path")
+    )
+
+    if not dataset_location:
+        raise ValueError(
+            "No training dataset was provided. "
+            "Use --data PATH or configure data.path in YAML."
+        )
+
+    if (
+        validation_location
+        and Path(dataset_location).expanduser().resolve()
+        == Path(validation_location).expanduser().resolve()
+    ):
+        raise ValueError(
+            "Training and validation paths must be different."
+        )
+
+    # --------------------------------------------------------
+    # LOAD DATA
+    # --------------------------------------------------------
+
+    print("\nLoading training dataset...")
+
+    training_records = load_dataset_pair(
+        dataset_location
+    )
+
+    if validation_location:
+
+        print("\nLoading official validation dataset...")
+
+        validation_records = load_dataset_pair(
+            validation_location
+        )
+
+        split_method = "separate official validation dataset"
+
+    else:
+
+        training_records, validation_records = split_records(
+            [item for kind, item in training_records if kind == "text"],
+            [item for kind, item in training_records if kind == "conversation"],
+            validation_ratio=float(
+                data_cfg.get("validation_ratio", 0.1)
+            ),
+            seed=seed,
+        )
+
+        # split_records returns tagged records.
+        split_method = "random record-level split"
+
+    training_documents, training_conversations = separate_records(
+        training_records
+    )
+
+    validation_documents, validation_conversations = separate_records(
+        validation_records
+    )
+
+    print("\nDataset summary:")
+    print(f"Training documents: {len(training_documents):,}")
+    print(f"Training conversations: {len(training_conversations):,}")
+    print(f"Validation documents: {len(validation_documents):,}")
+    print(f"Validation conversations: {len(validation_conversations):,}")
+    print(f"Validation method: {split_method}")
+
+    # --------------------------------------------------------
+    # OUTPUT DIRECTORIES
+    # --------------------------------------------------------
+
+    run_id = datetime.now(timezone.utc).strftime(
+        "%Y%m%d_%H%M%S"
+    )
+
+    output_dir = (
+        AI_DIR
+        / "experiments"
+        / "runs"
+        / f"jojo_mini_{run_id}"
+    )
+
+    output_dir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    checkpoint_dir = output_dir / "checkpoints"
+
+    checkpoint_dir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    tokenizer_dir = output_dir / "tokenizer"
+
+    resume_checkpoint = None
+
+    # --------------------------------------------------------
+    # TOKENIZER AND MODEL CONFIGURATION
+    # --------------------------------------------------------
+
+    if resume:
+
+        resume_path = Path(resume).expanduser().resolve()
+
+        if not resume_path.is_file():
+            raise FileNotFoundError(
+                f"Resume checkpoint not found: {resume_path}"
+            )
+
+        print(
+            f"\nLoading model weights from checkpoint: {resume_path}"
+        )
+
+        resume_checkpoint = torch.load(
+            resume_path,
+            map_location=device,
+            weights_only=False,
+        )
+
+        saved_config = resume_checkpoint.get("config")
+
+        if not isinstance(saved_config, dict):
+            raise ValueError(
+                "Checkpoint has no valid model configuration."
+            )
+
+        model_config = JojoConfig(**saved_config)
+
+        saved_tokenizer_dir = resume_checkpoint.get(
+            "tokenizer_dir"
+        )
+
+        if not saved_tokenizer_dir:
+            raise ValueError(
+                "Checkpoint does not identify its tokenizer."
+            )
+
+        tokenizer_dir = Path(saved_tokenizer_dir)
+
+        if not (
+            tokenizer_dir / "tokenizer.json"
+        ).is_file():
+            raise FileNotFoundError(
+                "The tokenizer belonging to this checkpoint is missing."
+            )
+
+        tokenizer = JojoTokenizer.from_pretrained(
+            tokenizer_dir
+        )
+
+        # We intentionally start a fresh optimizer and schedule.
+        # The old checkpoint's optimizer and scheduler are not restored.
+
+    else:
+
+        model_config = JojoConfig(**cfg["model"])
+
+        tokenizer_texts = get_tokenizer_training_texts(
+            training_documents,
+            training_conversations,
+        )
+
+        print(
+            "\nTraining tokenizer on training data only..."
+        )
+
+        tokenizer = JojoTokenizer.train_from_iterator(
+            tokenizer_texts,
+            vocab_size=model_config.vocab_size,
+            max_length=max_length,
+            show_progress=True,
+        )
+
+        tokenizer.save(tokenizer_dir)
+
+        model_config.vocab_size = tokenizer.vocab_size
+        model_config.pad_token_id = tokenizer.pad_token_id
+        model_config.bos_token_id = tokenizer.bos_token_id
+        model_config.eos_token_id = tokenizer.eos_token_id
+
+    # --------------------------------------------------------
+    # TOKENIZER COMPATIBILITY CHECKS
+    # --------------------------------------------------------
+
+    if tokenizer.vocab_size != model_config.vocab_size:
+        raise ValueError(
+            "Tokenizer and model vocabulary sizes do not match."
+        )
+
+    if tokenizer.pad_token_id != model_config.pad_token_id:
+        raise ValueError(
+            "Tokenizer and model PAD IDs do not match."
+        )
+
+    if tokenizer.bos_token_id != model_config.bos_token_id:
+        raise ValueError(
+            "Tokenizer and model BOS IDs do not match."
+        )
+
+    if tokenizer.eos_token_id != model_config.eos_token_id:
+        raise ValueError(
+            "Tokenizer and model EOS IDs do not match."
+        )
+
+    if max_length > model_config.n_positions:
+        raise ValueError(
+            "Training max_length cannot exceed model n_positions."
+        )
+
+    # --------------------------------------------------------
+    # DATASETS
+    # --------------------------------------------------------
+
+    train_dataset = build_dataset(
+        training_documents,
+        training_conversations,
+        tokenizer,
+        max_length,
+    )
+
+    validation_dataset = build_dataset(
+        validation_documents,
+        validation_conversations,
+        tokenizer,
+        max_length,
+    )
+
+    print(
+        f"\nTraining sequences: {len(train_dataset):,}"
+    )
+
+    print(
+        f"Validation sequences: {len(validation_dataset):,}"
+    )
+
+    print(
+        f"Training tokens: {train_dataset.total_tokens:,}"
+    )
+
+    print(
+        f"Validation tokens: {validation_dataset.total_tokens:,}"
+    )
+
+    if hasattr(train_dataset, "total_target_tokens"):
+        print(
+            f"Assistant target tokens: "
+            f"{train_dataset.total_target_tokens:,}"
+        )
+
+    loader_generator = torch.Generator()
+    loader_generator.manual_seed(seed)
+
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=batch_size,
+        shuffle=True,
+        drop_last=False,
+        generator=loader_generator,
+    )
+
+    validation_loader = DataLoader(
+        validation_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        drop_last=False,
+    )
+
+    # --------------------------------------------------------
+    # MODEL
+    # --------------------------------------------------------
+
+    model = JojoLMHeadModel(model_config).to(device)
+
+    if resume_checkpoint is not None:
+        model.load_state_dict(
+            resume_checkpoint["model"],
+            strict=True,
+        )
+
+        print(
+            "Existing model weights loaded successfully."
+        )
+
+    parameter_count = sum(
+        parameter.numel()
+        for parameter in model.parameters()
+    )
+
+    print(f"\nModel parameters: {parameter_count:,}")
+    print(f"Training steps: {total_steps}")
+
+    # --------------------------------------------------------
+    # OPTIMIZER AND SCHEDULER
+    # --------------------------------------------------------
 
     optimizer = torch.optim.AdamW(
         model.parameters(),
-        lr=train_cfg["learning_rate"],
-        weight_decay=train_cfg["weight_decay"],
+        lr=float(train_cfg["learning_rate"]),
+        weight_decay=float(train_cfg["weight_decay"]),
         betas=(0.9, 0.95),
     )
-    scheduler = get_cosine_schedule_with_warmup(
-        optimizer,
-        num_warmup_steps=train_cfg["warmup_steps"],
-        num_training_steps=train_cfg["max_steps"],
+
+    configured_warmup_steps = int(
+        train_cfg["warmup_steps"]
     )
 
-    start_step = 0
-    if resume and Path(resume).exists():
-        print(f"Resuming from {resume}")
-        ckpt = torch.load(resume, map_location=device)
-        model.load_state_dict(ckpt["model"])
-        optimizer.load_state_dict(ckpt["optimizer"])
-        scheduler.load_state_dict(ckpt["scheduler"])
-        start_step = ckpt.get("step", 0)
+    if configured_warmup_steps < 0:
+        raise ValueError(
+            "Configured warmup_steps cannot be negative."
+        )
 
-    # Training loop
+    warmup_steps = min(
+        configured_warmup_steps,
+        total_steps - 1,
+    )
+
+    print(
+        f"Effective warmup steps: {warmup_steps}"
+    )
+
+    scheduler = get_cosine_schedule_with_warmup(
+        optimizer,
+        num_warmup_steps=warmup_steps,
+        num_training_steps=total_steps,
+    )
+
+    # --------------------------------------------------------
+    # TRAINING LOOP
+    # --------------------------------------------------------
+
+    step = 0
+    last_metrics = {}
+
+    eval_every = int(train_cfg["eval_every"])
+    save_every = int(train_cfg["save_every"])
+    grad_clip = float(train_cfg["grad_clip"])
+
+    if (
+        eval_every < 1
+        or save_every < 1
+        or grad_clip <= 0
+    ):
+        raise ValueError(
+            "Invalid evaluation, saving, or gradient settings."
+        )
+
+    train_iterator = iter(train_loader)
+
     model.train()
-    step = start_step
-    train_iter = iter(train_loader)
-    log_history = []
 
-    pbar = tqdm(total=train_cfg["max_steps"] - start_step, desc="Training")
-    while step < train_cfg["max_steps"]:
-        try:
-            batch = next(train_iter)
-        except StopIteration:
-            train_iter = iter(train_loader)
-            batch = next(train_iter)
+    progress = tqdm(
+        total=total_steps,
+        desc="Training JOJO",
+    )
 
-        input_ids = batch["input_ids"].to(device)
-        attention_mask = batch["attention_mask"].to(device)
-        labels = batch["labels"].to(device)
+    started_at = time.time()
 
-        outputs = model(input_ids=input_ids, attention_mask=attention_mask, labels=labels)
-        loss = outputs["loss"]
+    try:
 
-        optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), train_cfg["grad_clip"])
-        optimizer.step()
-        scheduler.step()
+        while step < total_steps:
 
-        step += 1
-        pbar.update(1)
-        pbar.set_postfix(loss=f"{loss.item():.4f}", lr=f"{scheduler.get_last_lr()[0]:.2e}")
+            try:
+                batch = next(train_iterator)
 
-        if step % train_cfg["eval_every"] == 0 or step == train_cfg["max_steps"]:
-            val_loss, val_ppl = evaluate(model, val_loader, device)
-            log = {
-                "step": step,
-                "train_loss": loss.item(),
-                "val_loss": val_loss,
-                "val_perplexity": val_ppl,
-                "lr": scheduler.get_last_lr()[0],
-                "time": datetime.utcnow().isoformat(),
-            }
-            log_history.append(log)
-            print(f"\nStep {step}: train_loss={loss.item():.4f} val_loss={val_loss:.4f} ppl={val_ppl:.2f}")
+            except StopIteration:
+                train_iterator = iter(train_loader)
+                batch = next(train_iterator)
 
-            with open(out_dir / "metrics.jsonl", "a") as f:
-                f.write(json.dumps(log) + "\n")
+            input_ids = batch["input_ids"].to(device)
+            attention_mask = batch["attention_mask"].to(device)
+            labels = batch["labels"].to(device)
 
-        if step % train_cfg["save_every"] == 0 or step == train_cfg["max_steps"]:
-            ckpt_path = ckpt_dir / f"step_{step}.pt"
-            torch.save(
-                {
-                    "step": step,
-                    "model": model.state_dict(),
-                    "optimizer": optimizer.state_dict(),
-                    "scheduler": scheduler.state_dict(),
-                    "config": model_cfg.__dict__,
-                    "metrics": log_history[-1] if log_history else {},
-                },
-                ckpt_path,
+            optimizer.zero_grad(set_to_none=True)
+
+            outputs = model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                labels=labels,
             )
-            # Also save "latest"
-            torch.save(
-                {
-                    "step": step,
-                    "model": model.state_dict(),
-                    "config": model_cfg.__dict__,
-                },
-                ckpt_dir / "latest.pt",
+
+            loss = outputs["loss"]
+
+            if loss is None or not torch.isfinite(loss):
+                raise RuntimeError(
+                    "Invalid training loss detected. "
+                    "Training stopped."
+                )
+
+            loss.backward()
+
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(),
+                grad_clip,
             )
-            print(f"Saved checkpoint: {ckpt_path}")
 
-    pbar.close()
+            optimizer.step()
+            scheduler.step()
 
-    # Final experiment registry entry
+            step += 1
+            progress.update(1)
+
+            current_lr = scheduler.get_last_lr()[0]
+
+            progress.set_postfix(
+                loss=f"{loss.item():.4f}",
+                lr=f"{current_lr:.2e}",
+            )
+
+            should_evaluate = (
+                step % eval_every == 0
+                or step == total_steps
+            )
+
+            if should_evaluate:
+
+                validation_loss, validation_ppl = evaluate(
+                    model,
+                    validation_loader,
+                    device,
+                )
+
+                last_metrics = {
+                    "step": step,
+                    "train_loss": loss.item(),
+                    "validation_loss": validation_loss,
+                    "validation_perplexity": validation_ppl,
+                    "learning_rate": current_lr,
+                    "elapsed_seconds": round(
+                        time.time() - started_at,
+                        2,
+                    ),
+                }
+
+                print(
+                    f"\nStep {step}: "
+                    f"train_loss={loss.item():.4f} "
+                    f"validation_loss={validation_loss:.4f} "
+                    f"perplexity={validation_ppl:.2f}"
+                )
+
+                metrics_file = output_dir / "metrics.jsonl"
+
+                with metrics_file.open(
+                    "a",
+                    encoding="utf-8",
+                ) as file:
+                    file.write(
+                        json.dumps(last_metrics) + "\n"
+                    )
+
+                model.train()
+
+            should_save = (
+                step % save_every == 0
+                or step == total_steps
+            )
+
+            if should_save:
+
+                checkpoint_path = (
+                    checkpoint_dir / f"step_{step}.pt"
+                )
+
+                save_checkpoint(
+                    checkpoint_path,
+                    step,
+                    model,
+                    optimizer,
+                    scheduler,
+                    model_config,
+                    last_metrics,
+                    tokenizer_dir,
+                )
+
+                save_checkpoint(
+                    checkpoint_dir / "latest.pt",
+                    step,
+                    model,
+                    optimizer,
+                    scheduler,
+                    model_config,
+                    last_metrics,
+                    tokenizer_dir,
+                )
+
+                print(
+                    f"Checkpoint saved: {checkpoint_path}"
+                )
+
+    finally:
+        progress.close()
+
+    # --------------------------------------------------------
+    # FINAL METRICS
+    # --------------------------------------------------------
+
+    if not last_metrics:
+
+        validation_loss, validation_ppl = evaluate(
+            model,
+            validation_loader,
+            device,
+        )
+
+        last_metrics = {
+            "step": step,
+            "validation_loss": validation_loss,
+            "validation_perplexity": validation_ppl,
+        }
+
+    # --------------------------------------------------------
+    # FINAL CHECKPOINT AND PUBLISHING
+    # --------------------------------------------------------
+
+    final_checkpoint = checkpoint_dir / "latest.pt"
+
+    save_checkpoint(
+        final_checkpoint,
+        step,
+        model,
+        optimizer,
+        scheduler,
+        model_config,
+        last_metrics,
+        tokenizer_dir,
+    )
+
+    publish_latest(
+        final_checkpoint,
+        tokenizer_dir,
+    )
+
+    # --------------------------------------------------------
+    # EXPERIMENT REGISTRY
+    # --------------------------------------------------------
+
     registry = {
         "run_id": run_id,
         "model_name": "jojo-mini",
-        "parameters": n_params,
-        "config": model_cfg.__dict__,
-        "final_metrics": log_history[-1] if log_history else {},
-        "checkpoint": str(ckpt_dir / "latest.pt"),
-        "tokenizer": str(tok_path),
+        "parameters": parameter_count,
+        "config": model_config.__dict__,
+        "final_metrics": last_metrics,
+        "checkpoint": str(final_checkpoint),
+        "tokenizer": str(tokenizer_dir),
+        "dataset_path": str(
+            Path(dataset_location).expanduser().resolve()
+        ),
+        "validation_dataset_path": (
+            str(
+                Path(validation_location).expanduser().resolve()
+            )
+            if validation_location
+            else None
+        ),
+        "validation_method": split_method,
+        "training_documents": len(training_documents),
+        "training_conversations": len(training_conversations),
+        "validation_documents": len(validation_documents),
+        "validation_conversations": len(validation_conversations),
+        "training_sequences": len(train_dataset),
+        "validation_sequences": len(validation_dataset),
+        "training_tokens": train_dataset.total_tokens,
+        "validation_tokens": validation_dataset.total_tokens,
         "device": str(device),
-        "notes": "Tiny experimental model trained on sample data. Replace dataset for real work.",
+        "completed_at": datetime.now(timezone.utc).isoformat(),
+        "notes": (
+            "Structured conversations use assistant-only training targets. "
+            "Non-assistant messages are retained as context and masked "
+            "from the loss. Ordinary text uses causal language-model "
+            "training. Model weights are randomly initialized unless "
+            "a compatible checkpoint is supplied. When resuming, "
+            "model weights are loaded and a fresh optimizer and "
+            "learning-rate schedule are created."
+        ),
     }
-    with open(out_dir / "experiment.json", "w") as f:
-        json.dump(registry, f, indent=2)
 
-    print(f"\nTraining complete. Artifacts in: {out_dir}")
-    return out_dir
+    with (output_dir / "experiment.json").open(
+        "w",
+        encoding="utf-8",
+    ) as file:
+        json.dump(
+            registry,
+            file,
+            indent=2,
+        )
+
+    print("\n" + "=" * 60)
+    print("JOJO TRAINING COMPLETED")
+    print("=" * 60)
+    print(f"Experiment: {output_dir}")
+    print(f"Checkpoint: {final_checkpoint}")
+    print(f"Parameters: {parameter_count:,}")
+
+    return output_dir
 
 
-@torch.no_grad()
-def evaluate(model: JojoLMHeadModel, loader: DataLoader, device: torch.device):
-    model.eval()
-    total_loss = 0.0
-    n = 0
-    for batch in loader:
-        input_ids = batch["input_ids"].to(device)
-        attention_mask = batch["attention_mask"].to(device)
-        labels = batch["labels"].to(device)
-        outputs = model(input_ids=input_ids, attention_mask=attention_mask, labels=labels)
-        total_loss += outputs["loss"].item()
-        n += 1
-    model.train()
-    avg_loss = total_loss / max(n, 1)
-    ppl = math.exp(min(avg_loss, 20))  # cap for numerical stability
-    return avg_loss, ppl
-
+# ============================================================
+# COMMAND LINE INTERFACE
+# ============================================================
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Train JOJO Mini")
-    parser.add_argument("--config", type=str, default=None)
-    parser.add_argument("--steps", type=int, default=100)
-    parser.add_argument("--resume", type=str, default=None)
+
+    parser = argparse.ArgumentParser(
+        description=(
+            "Train JOJO Mini using real text or structured conversations."
+        )
+    )
+
+    parser.add_argument(
+        "--config",
+        type=str,
+        default=None,
+    )
+
+    parser.add_argument(
+        "--data",
+        type=str,
+        default=None,
+        help="Path to the training dataset file or directory.",
+    )
+
+    parser.add_argument(
+        "--validation-data",
+        type=str,
+        default=None,
+        help="Optional separate official validation dataset.",
+    )
+
+    parser.add_argument(
+        "--steps",
+        type=int,
+        default=None,
+    )
+
+    parser.add_argument(
+        "--resume",
+        type=str,
+        default=None,
+        help="Initialize model weights from a compatible checkpoint.",
+    )
+
     args = parser.parse_args()
-    train(config_path=args.config, steps=args.steps, resume=args.resume)
+
+    train(
+        config_path=args.config,
+        steps=args.steps,
+        resume=args.resume,
+        data_path=args.data,
+        validation_data_path=args.validation_data,
+    )
