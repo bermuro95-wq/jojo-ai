@@ -1,8 +1,11 @@
+
 """
 JOJO Mini — Decoder-only Transformer from random initialization.
 
 This is JOJO's own model. Weights are initialized randomly.
 No pretrained generative LLM is used as the foundation.
+
+Optimized with KV caching for faster autoregressive generation.
 """
 
 from __future__ import annotations
@@ -38,7 +41,7 @@ class JojoConfig:
     def __post_init__(self):
         if self.n_inner is None:
             self.n_inner = 4 * self.n_embd
-        assert self.n_embd % self.n_head == 0, "n_embd must be divisible by n_head"
+        assert self.n_embd % self.n_head == 0
 
     @property
     def head_dim(self) -> int:
@@ -64,7 +67,9 @@ class CausalSelfAttention(nn.Module):
         self.attn_dropout = nn.Dropout(config.attn_pdrop)
         self.resid_dropout = nn.Dropout(config.resid_pdrop)
 
-        mask = torch.tril(torch.ones(config.n_positions, config.n_positions))
+        mask = torch.tril(
+            torch.ones(config.n_positions, config.n_positions)
+        )
         self.register_buffer(
             "bias",
             mask.view(1, 1, config.n_positions, config.n_positions),
@@ -74,7 +79,9 @@ class CausalSelfAttention(nn.Module):
         self,
         x: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+        past_key_value: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+        use_cache: bool = False,
+    ):
         B, T, C = x.size()
 
         qkv = self.c_attn(x)
@@ -84,13 +91,41 @@ class CausalSelfAttention(nn.Module):
         k = k.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
         v = v.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
 
-        att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(self.head_dim))
-        att = att.masked_fill(
-            self.bias[:, :, :T, :T] == 0,
-            float("-inf"),
+        past_length = 0
+
+        if past_key_value is not None:
+            past_k, past_v = past_key_value
+            past_length = past_k.size(-2)
+
+            k = torch.cat((past_k, k), dim=-2)
+            v = torch.cat((past_v, v), dim=-2)
+
+        total_length = past_length + T
+
+        if total_length > self.bias.size(-1):
+            raise ValueError(
+                f"Cached sequence length {total_length} exceeds "
+                f"maximum {self.bias.size(-1)}"
+            )
+
+        present = (k, v) if use_cache else None
+
+        att = (q @ k.transpose(-2, -1)) * (
+            1.0 / math.sqrt(self.head_dim)
         )
 
+        causal_mask = self.bias[
+            :, :, past_length:total_length, :total_length
+        ]
+
+        att = att.masked_fill(causal_mask == 0, float("-inf"))
+
         if attention_mask is not None:
+            if attention_mask.size(-1) != total_length:
+                raise ValueError(
+                    "attention_mask length must match cached key length"
+                )
+
             att = att.masked_fill(
                 attention_mask[:, None, None, :] == 0,
                 float("-inf"),
@@ -102,6 +137,10 @@ class CausalSelfAttention(nn.Module):
         y = att @ v
         y = y.transpose(1, 2).contiguous().view(B, T, C)
         y = self.resid_dropout(self.c_proj(y))
+
+        if use_cache:
+            return y, present
+
         return y
 
 
@@ -120,25 +159,51 @@ class MLP(nn.Module):
 class Block(nn.Module):
     def __init__(self, config: JojoConfig):
         super().__init__()
-        self.ln_1 = nn.LayerNorm(config.n_embd, eps=config.layer_norm_epsilon)
+        self.ln_1 = nn.LayerNorm(
+            config.n_embd,
+            eps=config.layer_norm_epsilon,
+        )
         self.attn = CausalSelfAttention(config)
-        self.ln_2 = nn.LayerNorm(config.n_embd, eps=config.layer_norm_epsilon)
+        self.ln_2 = nn.LayerNorm(
+            config.n_embd,
+            eps=config.layer_norm_epsilon,
+        )
         self.mlp = MLP(config)
 
     def forward(
         self,
         x: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        x = x + self.attn(self.ln_1(x), attention_mask=attention_mask)
+        past_key_value: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+        use_cache: bool = False,
+    ):
+        if use_cache:
+            attn_output, present = self.attn(
+                self.ln_1(x),
+                attention_mask=attention_mask,
+                past_key_value=past_key_value,
+                use_cache=True,
+            )
+        else:
+            attn_output = self.attn(
+                self.ln_1(x),
+                attention_mask=attention_mask,
+            )
+            present = None
+
+        x = x + attn_output
         x = x + self.mlp(self.ln_2(x))
+
+        if use_cache:
+            return x, present
+
         return x
 
 
 class JojoLMHeadModel(nn.Module):
     """
     JOJO Mini Language Model.
-    Decoder-only Transformer with tied embeddings (optional).
+    Decoder-only Transformer with optional tied embeddings and KV cache.
     """
 
     def __init__(self, config: JojoConfig):
@@ -148,9 +213,18 @@ class JojoLMHeadModel(nn.Module):
         self.wte = nn.Embedding(config.vocab_size, config.n_embd)
         self.wpe = nn.Embedding(config.n_positions, config.n_embd)
         self.drop = nn.Dropout(config.embd_pdrop)
-        self.h = nn.ModuleList([Block(config) for _ in range(config.n_layer)])
-        self.ln_f = nn.LayerNorm(config.n_embd, eps=config.layer_norm_epsilon)
-        self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
+        self.h = nn.ModuleList(
+            [Block(config) for _ in range(config.n_layer)]
+        )
+        self.ln_f = nn.LayerNorm(
+            config.n_embd,
+            eps=config.layer_norm_epsilon,
+        )
+        self.lm_head = nn.Linear(
+            config.n_embd,
+            config.vocab_size,
+            bias=False,
+        )
 
         if config.tie_word_embeddings:
             self.lm_head.weight = self.wte.weight
@@ -165,6 +239,7 @@ class JojoLMHeadModel(nn.Module):
             )
             if isinstance(module, nn.Linear) and module.bias is not None:
                 module.bias.data.zero_()
+
         elif isinstance(module, nn.LayerNorm):
             module.bias.data.zero_()
             module.weight.data.fill_(1.0)
@@ -174,15 +249,26 @@ class JojoLMHeadModel(nn.Module):
         input_ids: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
         labels: Optional[torch.Tensor] = None,
+        past_key_values: Optional[tuple] = None,
+        use_cache: bool = False,
     ) -> dict:
         B, T = input_ids.size()
-        assert T <= self.config.n_positions, (
-            f"Sequence length {T} > max {self.config.n_positions}"
-        )
+
+        past_length = 0
+        if past_key_values is not None:
+            past_length = past_key_values[0][0].size(-2)
+
+        total_length = past_length + T
+
+        if total_length > self.config.n_positions:
+            raise ValueError(
+                f"Sequence length {total_length} exceeds "
+                f"maximum {self.config.n_positions}"
+            )
 
         pos = torch.arange(
-            0,
-            T,
+            past_length,
+            total_length,
             dtype=torch.long,
             device=input_ids.device,
         ).unsqueeze(0)
@@ -191,8 +277,28 @@ class JojoLMHeadModel(nn.Module):
         pos_emb = self.wpe(pos)
         x = self.drop(tok_emb + pos_emb)
 
-        for block in self.h:
-            x = block(x, attention_mask=attention_mask)
+        presents = [] if use_cache else None
+
+        for i, block in enumerate(self.h):
+            layer_past = (
+                past_key_values[i]
+                if past_key_values is not None
+                else None
+            )
+
+            if use_cache:
+                x, present = block(
+                    x,
+                    attention_mask=attention_mask,
+                    past_key_value=layer_past,
+                    use_cache=True,
+                )
+                presents.append(present)
+            else:
+                x = block(
+                    x,
+                    attention_mask=attention_mask,
+                )
 
         x = self.ln_f(x)
         logits = self.lm_head(x)
@@ -203,19 +309,20 @@ class JojoLMHeadModel(nn.Module):
             shift_logits = logits[..., :-1, :].contiguous()
             shift_labels = labels[..., 1:].contiguous()
 
-            valid_targets = shift_labels != -100
-
-            if valid_targets.any():
+            if (shift_labels != -100).any():
                 loss = F.cross_entropy(
                     shift_logits.view(-1, shift_logits.size(-1)),
                     shift_labels.view(-1),
                     ignore_index=-100,
                 )
             else:
-                # Avoid NaN when a batch has no trainable targets.
                 loss = logits.sum() * 0.0
 
-        return {"logits": logits, "loss": loss}
+        return {
+            "logits": logits,
+            "loss": loss,
+            "past_key_values": tuple(presents) if use_cache else None,
+        }
 
     @torch.no_grad()
     def generate(
@@ -238,6 +345,12 @@ class JojoLMHeadModel(nn.Module):
                 "input_ids must have shape (batch, non-empty sequence)"
             )
 
+        if top_k is not None and top_k <= 0:
+            raise ValueError("top_k must be positive or None")
+
+        if top_p is not None and not 0 < top_p <= 1:
+            raise ValueError("top_p must be in the interval (0, 1]")
+
         was_training = self.training
         self.eval()
 
@@ -246,21 +359,38 @@ class JojoLMHeadModel(nn.Module):
                 eos_token_id = self.config.eos_token_id
 
             generated = input_ids
+            past_key_values = None
 
             for _ in range(max_new_tokens):
-                idx_cond = (
-                    generated
-                    if generated.size(1) <= self.config.n_positions
-                    else generated[:, -self.config.n_positions:]
+                cache_length = (
+                    past_key_values[0][0].size(-2)
+                    if past_key_values is not None
+                    else 0
                 )
 
-                outputs = self(idx_cond)
+                # Rebuild the cache when the context window is full.
+                if (
+                    past_key_values is None
+                    or cache_length >= self.config.n_positions
+                ):
+                    idx_cond = generated[:, -self.config.n_positions:]
+                    outputs = self(
+                        idx_cond,
+                        use_cache=True,
+                    )
+                else:
+                    # Process only the newest token.
+                    idx_cond = generated[:, -1:]
+                    outputs = self(
+                        idx_cond,
+                        past_key_values=past_key_values,
+                        use_cache=True,
+                    )
+
+                past_key_values = outputs["past_key_values"]
                 logits = outputs["logits"][:, -1, :] / temperature
 
                 if top_k is not None:
-                    if top_k <= 0:
-                        raise ValueError("top_k must be positive or None")
-
                     k = min(top_k, logits.size(-1))
                     values, _ = torch.topk(logits, k)
 
@@ -270,11 +400,6 @@ class JojoLMHeadModel(nn.Module):
                     )
 
                 if top_p is not None:
-                    if not 0 < top_p <= 1:
-                        raise ValueError(
-                            "top_p must be in the interval (0, 1]"
-                        )
-
                     sorted_logits, sorted_indices = torch.sort(
                         logits,
                         descending=True,
