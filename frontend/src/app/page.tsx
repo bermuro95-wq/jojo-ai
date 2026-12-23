@@ -1,4 +1,5 @@
 
+
 "use client";
 
 import { useState, useRef, useEffect, useCallback } from "react";
@@ -16,6 +17,16 @@ type Message = {
   id: string;
   role: "user" | "assistant" | "system";
   content: string;
+};
+
+type StreamEvent = {
+  type?: string;
+  text?: string;
+  error?: string;
+  message?: string | { id?: string; content?: string };
+  conversation_id?: string;
+  id?: string;
+  generated?: string;
 };
 
 const API_URL =
@@ -204,9 +215,19 @@ export default function ChatPage() {
         content,
       };
 
+      const assistantId = crypto.randomUUID();
+
       const updatedMessages = [...messages, userMsg];
 
-      setMessages(updatedMessages);
+      setMessages([
+        ...updatedMessages,
+        {
+          id: assistantId,
+          role: "assistant",
+          content: "",
+        },
+      ]);
+
       setInput("");
 
       try {
@@ -217,6 +238,7 @@ export default function ChatPage() {
           headers: {
             "Content-Type": "application/json",
             Authorization: `Bearer ${accessToken}`,
+            Accept: "text/event-stream",
           },
           body: JSON.stringify({
             messages: updatedMessages.map((message) => ({
@@ -226,6 +248,7 @@ export default function ChatPage() {
             ...(conversationId
               ? { conversation_id: conversationId }
               : {}),
+            stream: true,
           }),
         });
 
@@ -237,28 +260,150 @@ export default function ChatPage() {
           );
         }
 
-        const data = await response.json();
-
-        if (data.conversation_id) {
-          setConversationId(data.conversation_id);
+        if (!response.body) {
+          throw new Error("The server did not provide a response stream.");
         }
 
-        const assistantMessage: Message = {
-          id: data.id || crypto.randomUUID(),
-          role: "assistant",
-          content: data.message?.content || "No response received.",
+        const contentType = response.headers.get("content-type") || "";
+
+        if (!contentType.includes("text/event-stream")) {
+          throw new Error(
+            "The server did not return a streaming response. Check the backend deployment."
+          );
+        }
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+
+        let buffer = "";
+        let assistantText = "";
+        let completed = false;
+
+        const processEvent = (block: string) => {
+          const dataLines = block
+            .split("\n")
+            .filter((line) => line.startsWith("data:"))
+            .map((line) => line.slice(5).trimStart());
+
+          if (dataLines.length === 0) return;
+
+          const dataText = dataLines.join("\n");
+
+          let event: StreamEvent;
+
+          try {
+            event = JSON.parse(dataText) as StreamEvent;
+          } catch {
+            throw new Error("JOJO received an invalid streaming event.");
+          }
+
+          if (event.type === "meta") {
+            if (event.conversation_id) {
+              setConversationId(event.conversation_id);
+            }
+            return;
+          }
+
+          if (event.type === "token") {
+            if (typeof event.text === "string") {
+              assistantText = event.text;
+
+              setMessages((previous) =>
+                previous.map((message) =>
+                  message.id === assistantId
+                    ? { ...message, content: assistantText }
+                    : message
+                )
+              );
+            }
+            return;
+          }
+
+          if (event.type === "error") {
+            const errorMessage =
+              typeof event.error === "string"
+                ? event.error
+                : typeof event.message === "string"
+                  ? event.message
+                  : "The streaming response failed.";
+
+            throw new Error(errorMessage);
+          }
+
+          if (event.type === "done") {
+            completed = true;
+
+            if (event.conversation_id) {
+              setConversationId(event.conversation_id);
+            }
+
+            const finalMessage =
+              typeof event.message === "object" && event.message !== null
+                ? event.message
+                : null;
+
+            const finalContent =
+              typeof finalMessage?.content === "string"
+                ? finalMessage.content
+                : typeof event.generated === "string"
+                  ? event.generated
+                  : assistantText;
+
+            assistantText = finalContent || assistantText;
+
+            setMessages((previous) =>
+              previous.map((message) =>
+                message.id === assistantId
+                  ? { ...message, content: assistantText }
+                  : message
+              )
+            );
+          }
         };
 
-        setMessages((previous) => [
-          ...previous,
-          assistantMessage,
-        ]);
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
 
-        if (voiceEnabled && assistantMessage.content) {
-          await playElevenLabsSpeech(
-            assistantMessage.content,
-            assistantMessage.id
+            if (done) break;
+
+            buffer += decoder.decode(value, { stream: true });
+            buffer = buffer.replace(/\r\n/g, "\n");
+
+            let separatorIndex = buffer.indexOf("\n\n");
+
+            while (separatorIndex !== -1) {
+              const block = buffer.slice(0, separatorIndex);
+              buffer = buffer.slice(separatorIndex + 2);
+
+              processEvent(block);
+
+              separatorIndex = buffer.indexOf("\n\n");
+            }
+          }
+
+          buffer += decoder.decode();
+          buffer = buffer.replace(/\r\n/g, "\n");
+
+          if (buffer.trim()) {
+            processEvent(buffer);
+          }
+        } finally {
+          reader.releaseLock();
+        }
+
+        if (!completed) {
+          throw new Error(
+            "JOJO's response stream ended before completion. Please try again."
           );
+        }
+
+        if (!assistantText.trim()) {
+          throw new Error("JOJO completed the request without generating text.");
+        }
+
+        if (voiceEnabled) {
+          await playElevenLabsSpeech(assistantText, assistantId);
         } else if (liveModeRef.current) {
           void startLiveMicrophone();
         }
@@ -266,14 +411,16 @@ export default function ChatPage() {
         const message =
           error instanceof Error ? error.message : "Unknown error";
 
-        setMessages((previous) => [
-          ...previous,
-          {
-            id: crypto.randomUUID(),
-            role: "assistant",
-            content: `JOJO connection error: ${message}`,
-          },
-        ]);
+        setMessages((previous) =>
+          previous.map((item) =>
+            item.id === assistantId
+              ? {
+                  ...item,
+                  content: `JOJO connection error: ${message}`,
+                }
+              : item
+          )
+        );
 
         if (liveModeRef.current) {
           setVoiceError(message);
@@ -547,7 +694,8 @@ export default function ChatPage() {
       {
         id: "welcome",
         role: "assistant",
-        content: "Hello. I am JOJO — an independent AI under active development.",
+        content:
+          "Hello. I am JOJO — an independent AI under active development.",
       },
     ]);
   }

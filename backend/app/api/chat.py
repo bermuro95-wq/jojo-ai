@@ -1,8 +1,9 @@
-
-"""JOJO chat API with authenticated Supabase persistence."""
+"""JOJO chat API with authenticated Supabase persistence and streaming."""
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import time
 from datetime import datetime, timezone
@@ -10,6 +11,7 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -45,6 +47,11 @@ class ChatResponse(BaseModel):
     message: ChatMessage
     model: str = "jojo-mini"
     created_at: str
+
+
+def _sse(event: dict) -> str:
+    """Format one Server-Sent Event."""
+    return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
 
 def _build_conversation_prompt(messages: list[ChatMessage]) -> str:
@@ -156,6 +163,135 @@ async def _save_message(
     return rows[0]
 
 
+async def _stream_chat_response(
+    *,
+    generator,
+    prompt: str,
+    max_tokens: int,
+    temperature: float,
+    conversation_id: str,
+    user_id: str,
+    current: AuthenticatedUser,
+):
+    """Stream generated text without blocking the API event loop."""
+
+    request_started = time.perf_counter()
+    generated_text = ""
+    stream = None
+    sentinel = object()
+
+    yield _sse({
+        "type": "meta",
+        "conversation_id": conversation_id,
+        "model": "jojo-mini",
+    })
+
+    def next_event():
+        try:
+            return next(stream)
+        except StopIteration:
+            return sentinel
+
+    try:
+        stream = generator.generate_stream(
+            prompt=prompt,
+            max_new_tokens=max_tokens,
+            temperature=temperature,
+        )
+
+        while True:
+            event = await asyncio.to_thread(next_event)
+
+            if event is sentinel:
+                break
+
+            event_type = event.get("type")
+
+            if event_type == "text":
+                generated_text = event.get("text", "")
+
+                yield _sse({
+                    "type": "token",
+                    "text": generated_text,
+                })
+
+            elif event_type == "error":
+                logger.error(
+                    "JOJO streaming generation failed: %s",
+                    event.get("error"),
+                )
+
+                yield _sse({
+                    "type": "error",
+                    "message": "JOJO could not generate a response.",
+                })
+                return
+
+            elif event_type == "done":
+                generated_text = event.get(
+                    "generated",
+                    generated_text,
+                ).strip()
+
+        if not generated_text:
+            yield _sse({
+                "type": "error",
+                "message": "JOJO generated an empty response.",
+            })
+            return
+
+        assistant_row = await _save_message(
+            conversation_id=conversation_id,
+            user_id=user_id,
+            role="assistant",
+            content=generated_text,
+            model_version="jojo-mini",
+            current=current,
+        )
+
+        created_at = assistant_row.get("created_at")
+
+        if not created_at:
+            created_at = datetime.now(timezone.utc).isoformat()
+
+        logger.info(
+            "JOJO streaming generation completed in %.3fs",
+            time.perf_counter() - request_started,
+        )
+
+        yield _sse({
+            "type": "done",
+            "id": str(assistant_row.get("id") or uuid4()),
+            "conversation_id": conversation_id,
+            "message": {
+                "role": "assistant",
+                "content": generated_text,
+            },
+            "model": "jojo-mini",
+            "created_at": created_at,
+        })
+
+    except InferenceUnavailableError:
+        logger.exception("JOJO inference is unavailable.")
+
+        yield _sse({
+            "type": "error",
+            "message": "JOJO inference is currently unavailable.",
+        })
+
+    except asyncio.CancelledError:
+        logger.info("JOJO streaming client disconnected.")
+        raise
+
+    except Exception:
+        logger.exception("JOJO streaming response failed.")
+
+        yield _sse({
+            "type": "error",
+            "message": "JOJO could not complete the response.",
+        })
+
+
 @router.post(
     "/chat",
     response_model=ChatResponse,
@@ -164,16 +300,10 @@ async def _save_message(
 async def chat(
     request: ChatRequest,
     current: AuthenticatedUser = Depends(get_current_user),
-) -> ChatResponse:
+):
     """Generate and persist a JOJO assistant response."""
 
     request_started = time.perf_counter()
-
-    if request.stream:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Streaming is not supported yet.",
-        )
 
     user_messages = [
         message for message in request.messages
@@ -202,7 +332,7 @@ async def chat(
 
     conversation_time = time.perf_counter() - stage_started
 
-    # Save the latest user message.
+    # Save the user's message before generation.
     stage_started = time.perf_counter()
 
     await _save_message(
@@ -216,12 +346,37 @@ async def chat(
 
     user_save_time = time.perf_counter() - stage_started
 
-    # Generate the assistant response without blocking the API event loop.
+    generator = get_generator()
+
+    # Streaming response.
+    if request.stream:
+        logger.info(
+            "JOJO streaming request prepared in %.3fs",
+            time.perf_counter() - request_started,
+        )
+
+        return StreamingResponse(
+            _stream_chat_response(
+                generator=generator,
+                prompt=prompt,
+                max_tokens=request.max_tokens,
+                temperature=request.temperature,
+                conversation_id=conversation_id,
+                user_id=user_id,
+                current=current,
+            ),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    # Existing non-streaming response.
     stage_started = time.perf_counter()
 
     try:
-        generator = get_generator()
-
         result = await run_in_threadpool(
             generator.generate,
             prompt=prompt,
@@ -240,6 +395,7 @@ async def chat(
 
     except InferenceUnavailableError as exc:
         logger.exception("JOJO inference is unavailable.")
+
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
@@ -250,6 +406,7 @@ async def chat(
 
     except Exception as exc:
         logger.exception("JOJO generation failed.")
+
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="JOJO could not generate a response.",
@@ -270,7 +427,6 @@ async def chat(
     )
 
     assistant_save_time = time.perf_counter() - stage_started
-
     total_time = time.perf_counter() - request_started
 
     logger.info(

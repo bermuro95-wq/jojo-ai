@@ -1,4 +1,3 @@
-
 """
 JOJO AI inference service.
 
@@ -7,7 +6,9 @@ No external generative language model is used.
 """
 
 from pathlib import Path
+import queue
 import sys
+import threading
 from threading import Lock
 
 import torch
@@ -21,7 +22,6 @@ if str(AI_DIR) not in sys.path:
 
 from architecture.model import JojoConfig, JojoLMHeadModel
 from tokenizer.jojo_tokenizer import JojoTokenizer
-
 from app.core.config import settings
 
 
@@ -30,6 +30,8 @@ class InferenceUnavailableError(RuntimeError):
 
 
 class JojoInference:
+
+    _STREAM_END = object()
 
     def __init__(self):
         self.model = None
@@ -141,14 +143,12 @@ class JojoInference:
                     "Verify that both belong to the same training run."
                 ) from exc
 
-    def generate(
+    def _prepare_generation(
         self,
         prompt: str,
-        max_new_tokens: int | None = None,
-        temperature: float | None = None,
-    ) -> dict:
-        """Generate text while preserving the exact prompt formatting."""
-
+        max_new_tokens: int | None,
+        temperature: float | None,
+    ):
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("Prompt cannot be empty.")
 
@@ -190,8 +190,6 @@ class JojoInference:
         if prompt_budget < 1:
             raise ValueError("Model context window is too small.")
 
-        # Preserve leading newline and trailing space.
-        # ConversationDataset uses both when constructing messages.
         encoded = self.tokenizer.encode(
             prompt,
             add_special_tokens=False,
@@ -211,21 +209,272 @@ class JojoInference:
             device=self.device,
         )
 
-        with self.lock, torch.inference_mode():
-            generated_ids = self.model.generate(
-                input_ids=input_ids,
-                max_new_tokens=max_new_tokens,
-                temperature=float(temperature),
-                top_k=50,
-                top_p=0.9,
-                eos_token_id=self.tokenizer.eos_token_id,
+        return input_ids, max_new_tokens, float(temperature)
+
+    @staticmethod
+    def _filter_logits(
+        logits: torch.Tensor,
+        top_k: int = 50,
+        top_p: float = 0.9,
+    ) -> torch.Tensor:
+        """Apply top-k and nucleus sampling filters."""
+
+        logits = logits.clone()
+
+        if top_k > 0:
+            k = min(top_k, logits.size(-1))
+            threshold = torch.topk(logits, k)[0][..., -1, None]
+            logits = logits.masked_fill(
+                logits < threshold,
+                float("-inf"),
             )
 
-        generated_tokens = generated_ids[0].tolist()
-        new_tokens = generated_tokens[input_ids.shape[1]:]
+        if top_p < 1.0:
+            sorted_logits, sorted_indices = torch.sort(
+                logits,
+                descending=True,
+                dim=-1,
+            )
+
+            cumulative_probs = torch.softmax(
+                sorted_logits,
+                dim=-1,
+            ).cumsum(dim=-1)
+
+            sorted_indices_to_remove = cumulative_probs > top_p
+            sorted_indices_to_remove[..., 1:] = (
+                sorted_indices_to_remove[..., :-1].clone()
+            )
+            sorted_indices_to_remove[..., 0] = False
+
+            indices_to_remove = torch.zeros_like(
+                logits,
+                dtype=torch.bool,
+            ).scatter(
+                -1,
+                sorted_indices,
+                sorted_indices_to_remove,
+            )
+
+            logits = logits.masked_fill(
+                indices_to_remove,
+                float("-inf"),
+            )
+
+        return logits
+
+    def _next_token(
+        self,
+        current_input: torch.Tensor,
+        past_key_values,
+        temperature: float,
+    ):
+        outputs = self.model(
+            input_ids=current_input,
+            past_key_values=past_key_values,
+            use_cache=True,
+        )
+
+        logits = outputs["logits"][:, -1, :] / temperature
+        new_cache = outputs["past_key_values"]
+
+        logits = self._filter_logits(
+            logits,
+            top_k=50,
+            top_p=0.9,
+        )
+
+        probabilities = torch.softmax(logits, dim=-1)
+
+        next_token = torch.multinomial(
+            probabilities,
+            num_samples=1,
+        )
+
+        return next_token, new_cache
+
+    def _generate_stream_worker(
+        self,
+        prompt: str,
+        max_new_tokens: int | None,
+        temperature: float | None,
+        output_queue: queue.Queue,
+    ):
+        """Generate in one dedicated thread and publish text snapshots."""
+
+        try:
+            input_ids, max_new_tokens, temperature = (
+                self._prepare_generation(
+                    prompt,
+                    max_new_tokens,
+                    temperature,
+                )
+            )
+
+            generated = input_ids
+            generated_ids = []
+            past_key_values = None
+
+            with self.lock, torch.inference_mode():
+                for _ in range(max_new_tokens):
+                    cache_length = (
+                        past_key_values[0][0].size(-2)
+                        if past_key_values is not None
+                        else 0
+                    )
+
+                    if (
+                        past_key_values is None
+                        or cache_length >= self.model.config.n_positions
+                    ):
+                        current_input = generated[
+                            :, -self.model.config.n_positions:
+                        ]
+                        past_key_values = None
+                    else:
+                        current_input = generated[:, -1:]
+
+                    next_token, past_key_values = self._next_token(
+                        current_input,
+                        past_key_values,
+                        temperature,
+                    )
+
+                    token_id = next_token.item()
+
+                    if token_id == self.tokenizer.eos_token_id:
+                        break
+
+                    generated = torch.cat(
+                        [generated, next_token],
+                        dim=1,
+                    )
+                    generated_ids.append(token_id)
+
+                    text_snapshot = self.tokenizer.decode(
+                        generated_ids,
+                        skip_special_tokens=True,
+                    )
+
+                    output_queue.put({
+                        "type": "text",
+                        "text": text_snapshot,
+                    })
+
+            final_text = self.tokenizer.decode(
+                generated_ids,
+                skip_special_tokens=True,
+            ).strip()
+
+            output_queue.put({
+                "type": "done",
+                "generated": final_text,
+                "model": "jojo-mini",
+                "device": str(self.device),
+                "generated_tokens": len(generated_ids),
+                "checkpoint": str(self.checkpoint_path),
+            })
+
+        except Exception as exc:
+            output_queue.put({
+                "type": "error",
+                "error": str(exc),
+            })
+
+        finally:
+            output_queue.put(self._STREAM_END)
+
+    def generate_stream(
+        self,
+        prompt: str,
+        max_new_tokens: int | None = None,
+        temperature: float | None = None,
+    ):
+        """Yield incremental text snapshots from a dedicated thread."""
+
+        output_queue = queue.Queue()
+
+        worker = threading.Thread(
+            target=self._generate_stream_worker,
+            args=(
+                prompt,
+                max_new_tokens,
+                temperature,
+                output_queue,
+            ),
+            daemon=True,
+        )
+
+        worker.start()
+
+        while True:
+            item = output_queue.get()
+
+            if item is self._STREAM_END:
+                break
+
+            yield item
+
+        worker.join()
+
+    def generate(
+        self,
+        prompt: str,
+        max_new_tokens: int | None = None,
+        temperature: float | None = None,
+    ) -> dict:
+        """Generate a complete response using the KV cache."""
+
+        input_ids, max_new_tokens, temperature = (
+            self._prepare_generation(
+                prompt,
+                max_new_tokens,
+                temperature,
+            )
+        )
+
+        generated = input_ids
+        generated_ids = []
+        past_key_values = None
+
+        with self.lock, torch.inference_mode():
+            for _ in range(max_new_tokens):
+                cache_length = (
+                    past_key_values[0][0].size(-2)
+                    if past_key_values is not None
+                    else 0
+                )
+
+                if (
+                    past_key_values is None
+                    or cache_length >= self.model.config.n_positions
+                ):
+                    current_input = generated[
+                        :, -self.model.config.n_positions:
+                    ]
+                    past_key_values = None
+                else:
+                    current_input = generated[:, -1:]
+
+                next_token, past_key_values = self._next_token(
+                    current_input,
+                    past_key_values,
+                    temperature,
+                )
+
+                token_id = next_token.item()
+
+                if token_id == self.tokenizer.eos_token_id:
+                    break
+
+                generated = torch.cat(
+                    [generated, next_token],
+                    dim=1,
+                )
+                generated_ids.append(token_id)
 
         generated_text = self.tokenizer.decode(
-            new_tokens,
+            generated_ids,
             skip_special_tokens=True,
         ).strip()
 
@@ -233,7 +482,7 @@ class JojoInference:
             "generated": generated_text,
             "model": "jojo-mini",
             "device": str(self.device),
-            "generated_tokens": len(new_tokens),
+            "generated_tokens": len(generated_ids),
             "checkpoint": str(self.checkpoint_path),
         }
 
