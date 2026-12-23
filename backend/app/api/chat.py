@@ -1,3 +1,4 @@
+
 """JOJO chat API with authenticated Supabase persistence."""
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from app.core.auth import AuthenticatedUser, get_current_user
 from app.services.inference import (
@@ -214,13 +216,14 @@ async def chat(
 
     user_save_time = time.perf_counter() - stage_started
 
-    # Generate the assistant response.
+    # Generate the assistant response without blocking the API event loop.
     stage_started = time.perf_counter()
 
     try:
         generator = get_generator()
 
-        result = generator.generate(
+        result = await run_in_threadpool(
+            generator.generate,
             prompt=prompt,
             max_new_tokens=request.max_tokens,
             temperature=request.temperature,
