@@ -1,0 +1,25 @@
+# JOJO V2 Conversation Fine-Tuning — OASST1
+
+model:
+  vocab_size: 16000
+  n_positions: 256
+  n_embd: 128
+  n_layer: 3
+  n_head: 4
+  n_inner: 512
+
+training:
+  batch_size: 2
+  learning_rate: 0.00002
+  weight_decay: 0.01
+  max_steps: 1000
+  warmup_steps: 50
+  grad_clip: 1.0
+  eval_every: 100
+  save_every: 100
+  max_length: 256
+
+data:
+  path: .\ai\data\raw\oasst1\train.jsonl
+  validation_path: .\ai\data\raw\oasst1\validation.jsonl
+  validation_ratio: 0.0

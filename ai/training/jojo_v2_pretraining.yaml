@@ -1,0 +1,23 @@
+model:
+  vocab_size: 16000
+  n_positions: 256
+  n_embd: 128
+  n_layer: 3
+  n_head: 4
+  n_inner: 512
+
+training:
+  batch_size: 4
+  learning_rate: 0.0002
+  weight_decay: 0.01
+  max_steps: 10
+  warmup_steps: 2
+  grad_clip: 1.0
+  eval_every: 5
+  save_every: 10
+  max_length: 256
+
+data:
+  path: .\ai\data\raw\fineweb_edu\train.jsonl
+  validation_path: null
+  validation_ratio: 0.1

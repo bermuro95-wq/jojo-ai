@@ -1,11 +1,15 @@
 """JOJO Mini training pipeline.
 
 Supports:
-- Ordinary text pretraining (WikiText).
-- Structured conversational training (OASST1).
-- Assistant-only loss masking through ConversationDataset.
-- Separate validation data.
+- Ordinary text pretraining.
+- Structured conversational training.
+- Assistant-only loss masking.
+- Separate validation datasets.
 - Compatible model-weight initialization from checkpoints.
+- External tokenizer loading for fresh model training.
+- Safe experimental training without automatic production publishing.
+
+Production publishing requires the explicit --publish flag.
 """
 
 from __future__ import annotations
@@ -64,7 +68,6 @@ SUPPORTED_EXTENSIONS = {".txt", ".md", ".jsonl"}
 
 def clean_text(text: str) -> str:
     """Normalize whitespace without changing the language."""
-
     return " ".join(text.strip().split())
 
 
@@ -97,12 +100,10 @@ def normalize_conversation(
         if not role or not content:
             continue
 
-        normalized.append(
-            {
-                "role": role,
-                "content": content,
-            }
-        )
+        normalized.append({
+            "role": role,
+            "content": content,
+        })
 
     return normalized
 
@@ -131,13 +132,7 @@ def serialize_conversation(
 def load_training_data(
     data_path: str | Path,
 ) -> tuple[list[str], list[list[dict[str, str]]]]:
-    """
-    Load ordinary documents and structured conversations.
-
-    JSONL records with a messages array are treated as
-    structured conversations. Flattened text is only used
-    when structured messages are unavailable.
-    """
+    """Load ordinary documents and structured conversations."""
 
     path = Path(data_path).expanduser().resolve()
 
@@ -319,6 +314,7 @@ def separate_records(records):
     for record_type, content in records:
         if record_type == "text":
             documents.append(content)
+
         elif record_type == "conversation":
             conversations.append(content)
 
@@ -326,16 +322,14 @@ def separate_records(records):
 
 
 def load_dataset_pair(data_path: str | Path):
-    """Load a dataset and return its records in tagged form."""
+    """Load a dataset and return tagged records."""
 
     documents, conversations = load_training_data(data_path)
 
-    records = (
+    return (
         [("text", item) for item in documents]
         + [("conversation", item) for item in conversations]
     )
-
-    return records
 
 
 # ============================================================
@@ -348,7 +342,7 @@ def build_dataset(
     tokenizer: JojoTokenizer,
     max_length: int,
 ):
-    """Build text, conversation, or combined training datasets."""
+    """Build text, conversation, or combined datasets."""
 
     datasets = []
 
@@ -548,6 +542,11 @@ def save_checkpoint(
 ):
     """Save a complete training checkpoint."""
 
+    path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
     checkpoint = {
         "step": step,
         "model": model.state_dict(),
@@ -573,7 +572,21 @@ def publish_latest(
     checkpoint_path: Path,
     tokenizer_dir: Path,
 ):
-    """Publish the latest checkpoint and matching tokenizer."""
+    """Publish an evaluated checkpoint and its matching tokenizer.
+
+    This function is called only when --publish is explicitly supplied.
+    Existing production files are backed up before replacement.
+    """
+
+    if not checkpoint_path.is_file():
+        raise FileNotFoundError(
+            f"Checkpoint not found: {checkpoint_path}"
+        )
+
+    if not (tokenizer_dir / "tokenizer.json").is_file():
+        raise FileNotFoundError(
+            f"Tokenizer not found: {tokenizer_dir}"
+        )
 
     latest_dir = AI_DIR / "experiments" / "latest"
 
@@ -585,25 +598,83 @@ def publish_latest(
         exist_ok=True,
     )
 
-    shutil.copy2(
-        checkpoint_path,
-        latest_checkpoint_dir / "latest.pt",
+    production_checkpoint = (
+        latest_checkpoint_dir / "latest.pt"
     )
+
+    backup_checkpoint = (
+        latest_checkpoint_dir / "latest.pt.previous"
+    )
+
+    backup_tokenizer_dir = (
+        latest_dir / "tokenizer.previous"
+    )
+
+    if production_checkpoint.is_file():
+        shutil.copy2(
+            production_checkpoint,
+            backup_checkpoint,
+        )
+
+    if latest_tokenizer_dir.is_dir():
+        if backup_tokenizer_dir.exists():
+            shutil.rmtree(backup_tokenizer_dir)
+
+        shutil.copytree(
+            latest_tokenizer_dir,
+            backup_tokenizer_dir,
+        )
+
+    temporary_tokenizer_dir = (
+        latest_dir / "tokenizer.pending"
+    )
+
+    if temporary_tokenizer_dir.exists():
+        shutil.rmtree(temporary_tokenizer_dir)
 
     shutil.copytree(
         tokenizer_dir,
-        latest_tokenizer_dir,
-        dirs_exist_ok=True,
+        temporary_tokenizer_dir,
+    )
+
+    temporary_checkpoint = (
+        latest_checkpoint_dir / "latest.pending.pt"
+    )
+
+    shutil.copy2(
+        checkpoint_path,
+        temporary_checkpoint,
+    )
+
+    temporary_checkpoint.replace(
+        production_checkpoint
+    )
+
+    if latest_tokenizer_dir.exists():
+        shutil.rmtree(latest_tokenizer_dir)
+
+    temporary_tokenizer_dir.replace(
+        latest_tokenizer_dir
     )
 
     print(
-        f"Published checkpoint: "
-        f"{latest_checkpoint_dir / 'latest.pt'}"
+        "\nProduction checkpoint published:"
+        f"\n{production_checkpoint}"
     )
 
     print(
-        f"Published tokenizer: {latest_tokenizer_dir}"
+        f"Production tokenizer published:\n{latest_tokenizer_dir}"
     )
+
+    if backup_checkpoint.exists():
+        print(
+            f"Previous checkpoint backup:\n{backup_checkpoint}"
+        )
+
+    if backup_tokenizer_dir.exists():
+        print(
+            f"Previous tokenizer backup:\n{backup_tokenizer_dir}"
+        )
 
 
 # ============================================================
@@ -616,8 +687,16 @@ def train(
     resume: Optional[str] = None,
     data_path: Optional[str] = None,
     validation_data_path: Optional[str] = None,
+    tokenizer_path: Optional[str] = None,
+    publish: bool = False,
 ):
     """Train JOJO using real text or structured conversations."""
+
+    if resume and tokenizer_path:
+        raise ValueError(
+            "Use either --resume or --tokenizer, not both. "
+            "A resumed checkpoint already contains its tokenizer."
+        )
 
     seed = 42
 
@@ -635,6 +714,15 @@ def train(
     print("JOJO AI TRAINING")
     print("=" * 60)
     print(f"Device: {device}")
+
+    if publish:
+        print(
+            "\nWARNING: Production publishing is enabled."
+        )
+    else:
+        print(
+            "\nSafe experiment mode: production files will not be changed."
+        )
 
     default_config = {
         "model": {
@@ -678,6 +766,11 @@ def train(
             encoding="utf-8",
         ) as file:
             loaded_config = yaml.safe_load(file) or {}
+
+        if not isinstance(loaded_config, dict):
+            raise ValueError(
+                "Configuration file must contain a YAML mapping."
+            )
 
         for section, values in loaded_config.items():
 
@@ -773,7 +866,6 @@ def train(
             seed=seed,
         )
 
-        # split_records returns tagged records.
         split_method = "random record-level split"
 
     training_documents, training_conversations = separate_records(
@@ -790,6 +882,16 @@ def train(
     print(f"Validation documents: {len(validation_documents):,}")
     print(f"Validation conversations: {len(validation_conversations):,}")
     print(f"Validation method: {split_method}")
+
+    if not training_documents and not training_conversations:
+        raise ValueError(
+            "The training split contains no usable records."
+        )
+
+    if not validation_documents and not validation_conversations:
+        raise ValueError(
+            "The validation split contains no usable records."
+        )
 
     # --------------------------------------------------------
     # OUTPUT DIRECTORIES
@@ -808,7 +910,7 @@ def train(
 
     output_dir.mkdir(
         parents=True,
-        exist_ok=True,
+        exist_ok=False,
     )
 
     checkpoint_dir = output_dir / "checkpoints"
@@ -876,8 +978,67 @@ def train(
             tokenizer_dir
         )
 
-        # We intentionally start a fresh optimizer and schedule.
-        # The old checkpoint's optimizer and scheduler are not restored.
+        print(
+            "Checkpoint tokenizer loaded. "
+            "A new tokenizer will not be trained."
+        )
+
+        # A fresh optimizer and scheduler are created below.
+
+    elif tokenizer_path:
+
+        external_tokenizer_dir = (
+            Path(tokenizer_path).expanduser().resolve()
+        )
+
+        if not external_tokenizer_dir.is_dir():
+            raise FileNotFoundError(
+                "External tokenizer directory not found: "
+                f"{external_tokenizer_dir}"
+            )
+
+        if not (
+            external_tokenizer_dir / "tokenizer.json"
+        ).is_file():
+            raise FileNotFoundError(
+                "External tokenizer is missing tokenizer.json: "
+                f"{external_tokenizer_dir}"
+            )
+
+        print(
+            "\nLoading external JOJO tokenizer:"
+            f"\n{external_tokenizer_dir}"
+        )
+
+        tokenizer = JojoTokenizer.from_pretrained(
+            external_tokenizer_dir
+        )
+
+        # Fresh model initialization with tokenizer-compatible IDs.
+        model_config = JojoConfig(**cfg["model"])
+
+        model_config.vocab_size = tokenizer.vocab_size
+        model_config.pad_token_id = tokenizer.pad_token_id
+        model_config.bos_token_id = tokenizer.bos_token_id
+        model_config.eos_token_id = tokenizer.eos_token_id
+
+        # Keep a self-contained tokenizer copy beside the experiment.
+        shutil.copytree(
+            external_tokenizer_dir,
+            tokenizer_dir,
+        )
+
+        print(
+            "External tokenizer loaded successfully."
+        )
+
+        print(
+            f"Vocabulary size: {tokenizer.vocab_size:,}"
+        )
+
+        print(
+            "A new model will be initialized from random weights."
+        )
 
     else:
 
@@ -939,6 +1100,8 @@ def train(
     # DATASETS
     # --------------------------------------------------------
 
+    print("\nBuilding training dataset...")
+
     train_dataset = build_dataset(
         training_documents,
         training_conversations,
@@ -946,12 +1109,24 @@ def train(
         max_length,
     )
 
+    print("Building validation dataset...")
+
     validation_dataset = build_dataset(
         validation_documents,
         validation_conversations,
         tokenizer,
         max_length,
     )
+
+    if len(train_dataset) == 0:
+        raise ValueError(
+            "Training dataset contains zero sequences."
+        )
+
+    if len(validation_dataset) == 0:
+        raise ValueError(
+            "Validation dataset contains zero sequences."
+        )
 
     print(
         f"\nTraining sequences: {len(train_dataset):,}"
@@ -992,6 +1167,16 @@ def train(
         shuffle=False,
         drop_last=False,
     )
+
+    if len(train_loader) == 0:
+        raise ValueError(
+            "Training DataLoader contains no batches."
+        )
+
+    if len(validation_loader) == 0:
+        raise ValueError(
+            "Validation DataLoader contains no batches."
+        )
 
     # --------------------------------------------------------
     # MODEL
@@ -1092,7 +1277,14 @@ def train(
 
             except StopIteration:
                 train_iterator = iter(train_loader)
-                batch = next(train_iterator)
+
+                try:
+                    batch = next(train_iterator)
+
+                except StopIteration as exc:
+                    raise RuntimeError(
+                        "Training DataLoader unexpectedly became empty."
+                    ) from exc
 
             input_ids = batch["input_ids"].to(device)
             attention_mask = batch["attention_mask"].to(device)
@@ -1237,7 +1429,7 @@ def train(
         }
 
     # --------------------------------------------------------
-    # FINAL CHECKPOINT AND PUBLISHING
+    # FINAL CHECKPOINT
     # --------------------------------------------------------
 
     final_checkpoint = checkpoint_dir / "latest.pt"
@@ -1253,10 +1445,36 @@ def train(
         tokenizer_dir,
     )
 
-    publish_latest(
-        final_checkpoint,
-        tokenizer_dir,
+    print(
+        "\nExperimental checkpoint saved:"
+        f"\n{final_checkpoint}"
     )
+
+    # --------------------------------------------------------
+    # OPTIONAL PRODUCTION PUBLISHING
+    # --------------------------------------------------------
+
+    if publish:
+
+        print(
+            "\nExplicit production publishing requested."
+        )
+
+        publish_latest(
+            final_checkpoint,
+            tokenizer_dir,
+        )
+
+    else:
+
+        print(
+            "\nProduction checkpoint was NOT changed."
+        )
+
+        print(
+            "To publish this experiment later, "
+            "evaluate it first and use --publish."
+        )
 
     # --------------------------------------------------------
     # EXPERIMENT REGISTRY
@@ -1290,15 +1508,18 @@ def train(
         "training_tokens": train_dataset.total_tokens,
         "validation_tokens": validation_dataset.total_tokens,
         "device": str(device),
+        "published": publish,
         "completed_at": datetime.now(timezone.utc).isoformat(),
         "notes": (
             "Structured conversations use assistant-only training targets. "
             "Non-assistant messages are retained as context and masked "
             "from the loss. Ordinary text uses causal language-model "
             "training. Model weights are randomly initialized unless "
-            "a compatible checkpoint is supplied. When resuming, "
+            "a compatible checkpoint is supplied. External tokenizers "
+            "can be loaded for fresh model initialization. When resuming, "
             "model weights are loaded and a fresh optimizer and "
-            "learning-rate schedule are created."
+            "learning-rate schedule are created. Production publishing "
+            "is disabled by default and requires explicit --publish."
         ),
     }
 
@@ -1318,6 +1539,7 @@ def train(
     print(f"Experiment: {output_dir}")
     print(f"Checkpoint: {final_checkpoint}")
     print(f"Parameters: {parameter_count:,}")
+    print(f"Published: {publish}")
 
     return output_dir
 
@@ -1367,6 +1589,25 @@ if __name__ == "__main__":
         help="Initialize model weights from a compatible checkpoint.",
     )
 
+    parser.add_argument(
+        "--tokenizer",
+        type=str,
+        default=None,
+        help=(
+            "Load an existing tokenizer for fresh model training. "
+            "Cannot be combined with --resume."
+        ),
+    )
+
+    parser.add_argument(
+        "--publish",
+        action="store_true",
+        help=(
+            "Publish the final experiment checkpoint and tokenizer "
+            "to the production latest directory."
+        ),
+    )
+
     args = parser.parse_args()
 
     train(
@@ -1375,4 +1616,6 @@ if __name__ == "__main__":
         resume=args.resume,
         data_path=args.data,
         validation_data_path=args.validation_data,
+        tokenizer_path=args.tokenizer,
+        publish=args.publish,
     )

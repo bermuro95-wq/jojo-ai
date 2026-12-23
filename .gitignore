@@ -107,3 +107,5 @@ temp/
 *.backup
 *.download
 build-error.txt
+.venv*/
+venv*/
