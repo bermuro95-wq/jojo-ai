@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Literal
 from uuid import UUID, uuid4
@@ -164,6 +165,8 @@ async def chat(
 ) -> ChatResponse:
     """Generate and persist a JOJO assistant response."""
 
+    request_started = time.perf_counter()
+
     if request.stream:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -186,14 +189,20 @@ async def chat(
 
     prompt = _build_conversation_prompt(request.messages)
 
-    # Verify or create the conversation before generating a response.
+    # Verify or create the conversation.
+    stage_started = time.perf_counter()
+
     conversation_id = await _get_or_create_conversation(
         conversation_id=request.conversation_id,
         current=current,
         first_message=latest_user_message,
     )
 
+    conversation_time = time.perf_counter() - stage_started
+
     # Save the latest user message.
+    stage_started = time.perf_counter()
+
     await _save_message(
         conversation_id=conversation_id,
         user_id=user_id,
@@ -203,7 +212,11 @@ async def chat(
         current=current,
     )
 
+    user_save_time = time.perf_counter() - stage_started
+
     # Generate the assistant response.
+    stage_started = time.perf_counter()
+
     try:
         generator = get_generator()
 
@@ -239,7 +252,11 @@ async def chat(
             detail="JOJO could not generate a response.",
         ) from exc
 
+    generation_time = time.perf_counter() - stage_started
+
     # Save the assistant response.
+    stage_started = time.perf_counter()
+
     assistant_row = await _save_message(
         conversation_id=conversation_id,
         user_id=user_id,
@@ -247,6 +264,20 @@ async def chat(
         content=generated_text,
         model_version="jojo-mini",
         current=current,
+    )
+
+    assistant_save_time = time.perf_counter() - stage_started
+
+    total_time = time.perf_counter() - request_started
+
+    logger.info(
+        "JOJO chat timings: conversation=%.3fs user_save=%.3fs "
+        "generation=%.3fs assistant_save=%.3fs total=%.3fs",
+        conversation_time,
+        user_save_time,
+        generation_time,
+        assistant_save_time,
+        total_time,
     )
 
     created_at = assistant_row.get("created_at")
