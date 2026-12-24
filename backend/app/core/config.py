@@ -31,6 +31,22 @@ class Settings(BaseSettings):
     JOJO_MAX_NEW_TOKENS: int = 64
     JOJO_TEMPERATURE: float = 0.8
 
+    # JOJO unified intelligence configuration
+    JOJO_EXTERNAL_AI_ENABLED: bool = False
+    JOJO_EXTERNAL_AI_TIMEOUT: int = 45
+
+    # OpenAI
+    OPENAI_API_KEY: str = ""
+    OPENAI_MODEL: str = "gpt-4.1-mini"
+
+    # Google Gemini
+    GEMINI_API_KEY: str = ""
+    GEMINI_MODEL: str = "gemini-2.5-flash"
+
+    # Anthropic Claude
+    ANTHROPIC_API_KEY: str = ""
+    CLAUDE_MODEL: str = "claude-sonnet-4-20250514"
+
     # ElevenLabs voice configuration
     ELEVENLABS_API_KEY: str = ""
     ELEVENLABS_VOICE_ID: str = "JBFqnCBsd6RMkjVDRZzb"
