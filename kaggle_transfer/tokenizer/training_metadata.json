@@ -1,0 +1,17 @@
+{
+  "model_name": "JOJO v2",
+  "tokenizer_type": "BPE",
+  "dataset": "C:\\Users\\HP\\Desktop\\jojo-ai\\ai\\data\\raw\\fineweb_edu\\train.txt",
+  "vocab_size": 16000,
+  "requested_vocab_size": 16000,
+  "min_frequency": 2,
+  "lowercase": false,
+  "strip_accents": false,
+  "normalization": "none",
+  "special_token_ids": {
+    "pad": 0,
+    "unk": 1,
+    "bos": 2,
+    "eos": 3
+  }
+}
