@@ -1231,17 +1231,56 @@ def train(
         f"Effective warmup steps: {warmup_steps}"
     )
 
-    scheduler = get_cosine_schedule_with_warmup(
-        optimizer,
-        num_warmup_steps=warmup_steps,
-        num_training_steps=total_steps,
-    )
+    start_step = 0
+
+    if resume_checkpoint is not None:
+        if "optimizer" not in resume_checkpoint:
+            raise ValueError("Checkpoint has no optimizer state.")
+
+        if "scheduler" not in resume_checkpoint:
+            raise ValueError("Checkpoint has no scheduler state.")
+
+        start_step = int(resume_checkpoint.get("step", 0))
+
+        if start_step < 0:
+            raise ValueError("Checkpoint contains an invalid step.")
+
+        # A resumed run adds the requested number of steps.
+        schedule_total_steps = start_step + total_steps
+
+        # Continue the existing schedule without restarting warmup.
+        scheduler = get_cosine_schedule_with_warmup(
+            optimizer,
+            num_warmup_steps=0,
+            num_training_steps=schedule_total_steps,
+        )
+
+        optimizer.load_state_dict(
+            resume_checkpoint["optimizer"]
+        )
+
+        scheduler.load_state_dict(
+            resume_checkpoint["scheduler"]
+        )
+
+        print(f"Restored optimizer and scheduler at step {start_step:,}.")
+
+    else:
+        schedule_total_steps = total_steps
+
+        scheduler = get_cosine_schedule_with_warmup(
+            optimizer,
+            num_warmup_steps=warmup_steps,
+            num_training_steps=schedule_total_steps,
+        )
+
+    target_step = start_step + total_steps
 
     # --------------------------------------------------------
     # TRAINING LOOP
     # --------------------------------------------------------
 
-    step = 0
+    step = start_step
     last_metrics = {}
 
     eval_every = int(train_cfg["eval_every"])
@@ -1262,7 +1301,8 @@ def train(
     model.train()
 
     progress = tqdm(
-        total=total_steps,
+        total=target_step,
+        initial=step,
         desc="Training JOJO",
     )
 
@@ -1270,7 +1310,7 @@ def train(
 
     try:
 
-        while step < total_steps:
+        while step < target_step:
 
             try:
                 batch = next(train_iterator)
@@ -1328,7 +1368,7 @@ def train(
 
             should_evaluate = (
                 step % eval_every == 0
-                or step == total_steps
+                or step == target_step
             )
 
             if should_evaluate:
@@ -1372,7 +1412,7 @@ def train(
 
             should_save = (
                 step % save_every == 0
-                or step == total_steps
+                or step == target_step
             )
 
             if should_save:
@@ -1619,3 +1659,4 @@ if __name__ == "__main__":
         tokenizer_path=args.tokenizer,
         publish=args.publish,
     )
+
