@@ -1,4 +1,5 @@
-"""JOJO chat API with unified intelligence, local fallback, and Supabase persistence."""
+
+"""JOJO chat API with unified intelligence and Supabase persistence."""
 
 from __future__ import annotations
 
@@ -29,7 +30,6 @@ from app.services.unified_intelligence import (
 
 
 logger = logging.getLogger(__name__)
-
 router = APIRouter()
 
 
@@ -41,7 +41,7 @@ Your creator is Yoseph Abebe Ersedo, also known as Jossy, from Ethiopia.
 
 CREATOR BIOGRAPHY
 
-Yoseph Abebe Ersedo is an Information Systems graduate from Wachemo University (WCU), Ethiopia.
+Yoseph Abebe Ersedo is an Information Systems graduate of Wachemo University (WCU), Ethiopia.
 
 He is passionate about technology, software engineering, cybersecurity, artificial intelligence, machine learning, big data, and automation.
 
@@ -67,9 +67,9 @@ If someone asks "Who created you?", answer naturally:
 
 "I was created by Yoseph Abebe Ersedo, also known as Jossy, a technology developer from Ethiopia and an Information Systems graduate of Wachemo University."
 
-If someone asks "Tell me about your creator", explain his education, technical interests, cybersecurity activities, BRICS-related experience, and his ambition to build JOJO AI.
+If someone asks about your creator, explain his background naturally using the information above.
 
-If someone requests his full biography, provide a detailed and natural account using the information available here.
+If someone requests his full biography, provide a detailed account using only the information available here.
 
 Do not invent personal details, age, birthplace, family history, awards, employment history, or achievements.
 
@@ -106,7 +106,7 @@ class ChatMessage(BaseModel):
 class ChatRequest(BaseModel):
     messages: list[ChatMessage] = Field(min_length=1)
     conversation_id: UUID | None = None
-    max_tokens: int = Field(default=64, ge=1, le=256)
+    max_tokens: int = Field(default=512, ge=1, le=1024)
     temperature: float = Field(default=0.8, gt=0.0, le=2.0)
     stream: bool = False
 
@@ -120,12 +120,15 @@ class ChatResponse(BaseModel):
 
 
 def _sse(event: dict) -> str:
-    """Format one Server-Sent Event."""
     return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
 
 def _build_conversation_prompt(messages: list[ChatMessage]) -> str:
-    """Build the local model's conversation prompt."""
+    if messages[-1].role != "user":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The last message must be from the user.",
+        )
 
     lines = [f"System: {JOJO_SYSTEM_PROMPT.strip()}"]
 
@@ -138,18 +141,10 @@ def _build_conversation_prompt(messages: list[ChatMessage]) -> str:
         elif message.role == "assistant":
             lines.append(f"\nAssistant: {message.content.strip()}")
 
-    if messages[-1].role != "user":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="The last message must be from the user.",
-        )
-
     return "\n".join(lines) + "\nAssistant: "
 
 
 def _external_messages(messages: list[ChatMessage]) -> list[dict]:
-    """Prepare only user and assistant messages for external intelligence."""
-
     return [
         {
             "role": message.role,
@@ -166,8 +161,6 @@ async def _get_or_create_conversation(
     current: AuthenticatedUser,
     first_message: str,
 ) -> str:
-    """Verify conversation ownership or create a new conversation."""
-
     user_id = current.user["id"]
 
     if conversation_id is not None:
@@ -222,8 +215,6 @@ async def _save_message(
     model_version: str | None,
     current: AuthenticatedUser,
 ) -> dict:
-    """Persist a message using the authenticated Supabase session."""
-
     rows = await supabase.request(
         method="POST",
         table="messages",
@@ -256,7 +247,7 @@ async def _stream_local_response(
     user_id: str,
     current: AuthenticatedUser,
 ):
-    """Stream responses from JOJO's independently trained local model."""
+    """Stream responses from the independently trained local model."""
 
     request_started = time.perf_counter()
     generated_text = ""
@@ -380,14 +371,19 @@ async def _stream_local_response(
 async def _stream_unified_response(
     *,
     messages: list[ChatMessage],
-    prompt: str,
     max_tokens: int,
     temperature: float,
     conversation_id: str,
     user_id: str,
     current: AuthenticatedUser,
 ):
-    """Generate one unified response, falling back to the local model."""
+    """Stream a unified response without hiding provider failures."""
+
+    yield _sse({
+        "type": "meta",
+        "conversation_id": conversation_id,
+        "model": "jojo-unified",
+    })
 
     try:
         result = await unified_intelligence.generate_reply(
@@ -418,13 +414,11 @@ async def _stream_unified_response(
         if not created_at:
             created_at = datetime.now(timezone.utc).isoformat()
 
-        yield _sse({
-            "type": "meta",
-            "conversation_id": conversation_id,
-            "model": "jojo-unified",
-        })
+        logger.info(
+            "JOJO external response generated using providers: %s",
+            result.get("providers_used", []),
+        )
 
-        # The unified service returns a complete answer, not token chunks.
         yield _sse({
             "type": "token",
             "text": generated_text,
@@ -438,31 +432,24 @@ async def _stream_unified_response(
                 "role": "assistant",
                 "content": generated_text,
             },
-            "model": "jojo-unified",
+            "model": result.get("model", "jojo-unified"),
             "created_at": created_at,
         })
 
-        return
-
-    except UnifiedIntelligenceError:
-        logger.exception(
-            "JOJO unified intelligence failed; falling back to local model."
-        )
+    except asyncio.CancelledError:
+        logger.info("JOJO external streaming client disconnected.")
+        raise
 
     except Exception:
-        logger.exception(
-            "Unexpected unified intelligence error; falling back to local model."
-        )
+        logger.exception("JOJO external intelligence failed.")
 
-    async for event in _stream_local_response(
-        prompt=prompt,
-        max_tokens=max_tokens,
-        temperature=temperature,
-        conversation_id=conversation_id,
-        user_id=user_id,
-        current=current,
-    ):
-        yield event
+        yield _sse({
+            "type": "error",
+            "message": (
+                "JOJO's external AI service could not generate a response. "
+                "Please try again shortly."
+            ),
+        })
 
 
 @router.post(
@@ -494,17 +481,11 @@ async def chat(
 
     prompt = _build_conversation_prompt(request.messages)
 
-    stage_started = time.perf_counter()
-
     conversation_id = await _get_or_create_conversation(
         conversation_id=request.conversation_id,
         current=current,
         first_message=latest_user_message,
     )
-
-    conversation_time = time.perf_counter() - stage_started
-
-    stage_started = time.perf_counter()
 
     await _save_message(
         conversation_id=conversation_id,
@@ -515,18 +496,10 @@ async def chat(
         current=current,
     )
 
-    user_save_time = time.perf_counter() - stage_started
-
     if request.stream:
-        logger.info(
-            "JOJO streaming request prepared in %.3fs",
-            time.perf_counter() - request_started,
-        )
-
         if settings.JOJO_EXTERNAL_AI_ENABLED:
             response_stream = _stream_unified_response(
                 messages=request.messages,
-                prompt=prompt,
                 max_tokens=request.max_tokens,
                 temperature=request.temperature,
                 conversation_id=conversation_id,
@@ -555,9 +528,6 @@ async def chat(
 
     stage_started = time.perf_counter()
 
-    generated_text = ""
-    model_name = "jojo-mini"
-
     if settings.JOJO_EXTERNAL_AI_ENABLED:
         try:
             result = await unified_intelligence.generate_reply(
@@ -575,17 +545,18 @@ async def chat(
                     "Unified intelligence returned an empty response."
                 )
 
-        except UnifiedIntelligenceError:
-            logger.exception(
-                "JOJO unified intelligence failed; using local model."
-            )
+        except Exception as exc:
+            logger.exception("JOJO external intelligence failed.")
 
-        except Exception:
-            logger.exception(
-                "Unexpected unified intelligence error; using local model."
-            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=(
+                    "JOJO's external AI service could not generate "
+                    "a response. Please try again shortly."
+                ),
+            ) from exc
 
-    if not generated_text:
+    else:
         try:
             generator = get_generator()
 
@@ -626,8 +597,6 @@ async def chat(
 
     generation_time = time.perf_counter() - stage_started
 
-    stage_started = time.perf_counter()
-
     assistant_row = await _save_message(
         conversation_id=conversation_id,
         user_id=user_id,
@@ -637,16 +606,11 @@ async def chat(
         current=current,
     )
 
-    assistant_save_time = time.perf_counter() - stage_started
     total_time = time.perf_counter() - request_started
 
     logger.info(
-        "JOJO chat timings: conversation=%.3fs user_save=%.3fs "
-        "generation=%.3fs assistant_save=%.3fs total=%.3fs model=%s",
-        conversation_time,
-        user_save_time,
+        "JOJO chat completed: generation=%.3fs total=%.3fs model=%s",
         generation_time,
-        assistant_save_time,
         total_time,
         model_name,
     )
