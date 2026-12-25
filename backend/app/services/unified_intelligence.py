@@ -71,6 +71,57 @@ class UnifiedIntelligence:
 
         return cleaned
 
+    @staticmethod
+    def _require_api_key() -> str:
+        api_key = str(settings.GEMINI_API_KEY or "").strip()
+
+        if not api_key:
+            raise UnifiedIntelligenceError(
+                "JOJO Gemini service is not configured."
+            )
+
+        if any(ord(char) < 32 or ord(char) == 127 for char in api_key):
+            raise UnifiedIntelligenceError(
+                "Gemini API key contains invalid whitespace."
+            )
+
+        return api_key
+
+    @classmethod
+    def _build_url(cls, action: str) -> str:
+        """Build a clean Gemini URL and reject hidden control characters."""
+
+        base_url = str(cls.GEMINI_URL).strip().rstrip("/")
+        model = str(settings.GEMINI_MODEL or "").strip()
+
+        if not model:
+            raise UnifiedIntelligenceError(
+                "GEMINI_MODEL is not configured."
+            )
+
+        if any(char.isspace() for char in model):
+            raise UnifiedIntelligenceError(
+                "GEMINI_MODEL contains whitespace. "
+                "Check the Render environment variable."
+            )
+
+        if any(ord(char) < 32 or ord(char) == 127 for char in base_url):
+            raise UnifiedIntelligenceError(
+                "Gemini API base URL contains invalid characters."
+            )
+
+        if "/" in model or "\\" in model or "?" in model or "#" in model:
+            raise UnifiedIntelligenceError(
+                "GEMINI_MODEL contains invalid characters."
+            )
+
+        if action not in {"generateContent", "streamGenerateContent"}:
+            raise UnifiedIntelligenceError(
+                "Unsupported Gemini request operation."
+            )
+
+        return f"{base_url}/{model}:{action}"
+
     def _build_payload(
         self,
         messages: list[dict[str, Any]],
@@ -111,16 +162,6 @@ class UnifiedIntelligence:
             },
         }
 
-    def _require_api_key(self) -> str:
-        api_key = settings.GEMINI_API_KEY
-
-        if not api_key:
-            raise UnifiedIntelligenceError(
-                "JOJO Gemini service is not configured."
-            )
-
-        return api_key
-
     @staticmethod
     def _extract_text(data: dict[str, Any]) -> str:
         candidates = data.get("candidates", [])
@@ -148,17 +189,13 @@ class UnifiedIntelligence:
         """Generate a complete response exclusively through Gemini."""
 
         api_key = self._require_api_key()
+        url = self._build_url("generateContent")
 
         payload = self._build_payload(
             messages,
             system_prompt,
             max_tokens,
             temperature,
-        )
-
-        url = (
-            f"{self.GEMINI_URL}/"
-            f"{settings.GEMINI_MODEL}:generateContent"
         )
 
         try:
@@ -229,17 +266,13 @@ class UnifiedIntelligence:
         """Stream generated text chunks directly from Gemini."""
 
         api_key = self._require_api_key()
+        url = self._build_url("streamGenerateContent")
 
         payload = self._build_payload(
             messages,
             system_prompt,
             max_tokens,
             temperature,
-        )
-
-        url = (
-            f"{self.GEMINI_URL}/"
-            f"{settings.GEMINI_MODEL}:streamGenerateContent"
         )
 
         received_text = False
