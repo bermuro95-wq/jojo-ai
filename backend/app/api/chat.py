@@ -238,6 +238,45 @@ async def _save_message(
     return rows[0]
 
 
+async def _persist_streamed_assistant(
+    *,
+    conversation_id: str,
+    user_id: str,
+    content: str,
+    model_version: str,
+    current: AuthenticatedUser,
+) -> tuple[str, str]:
+    """Persist a streamed answer without making persistence a delivery gate."""
+
+    assistant_id = str(uuid4())
+    created_at = datetime.now(timezone.utc).isoformat()
+
+    try:
+        assistant_row = await _save_message(
+            conversation_id=conversation_id,
+            user_id=user_id,
+            role="assistant",
+            content=content,
+            model_version=model_version,
+            current=current,
+        )
+
+        if assistant_row:
+            assistant_id = str(
+                assistant_row.get("id") or assistant_id
+            )
+            created_at = (
+                assistant_row.get("created_at") or created_at
+            )
+
+    except Exception:
+        logger.exception(
+            "JOJO streamed its response, but Supabase persistence failed."
+        )
+
+    return assistant_id, created_at
+
+
 async def _stream_local_response(
     *,
     prompt: str,
@@ -316,19 +355,13 @@ async def _stream_local_response(
             })
             return
 
-        assistant_row = await _save_message(
+        assistant_id, created_at = await _persist_streamed_assistant(
             conversation_id=conversation_id,
             user_id=user_id,
-            role="assistant",
             content=generated_text,
             model_version="jojo-mini",
             current=current,
         )
-
-        created_at = assistant_row.get("created_at")
-
-        if not created_at:
-            created_at = datetime.now(timezone.utc).isoformat()
 
         logger.info(
             "JOJO local streaming completed in %.3fs",
@@ -337,7 +370,7 @@ async def _stream_local_response(
 
         yield _sse({
             "type": "done",
-            "id": str(assistant_row.get("id") or uuid4()),
+            "id": assistant_id,
             "conversation_id": conversation_id,
             "message": {
                 "role": "assistant",
@@ -377,7 +410,9 @@ async def _stream_unified_response(
     user_id: str,
     current: AuthenticatedUser,
 ):
-    """Stream a unified response without hiding provider failures."""
+    """Deliver unified AI responses before attempting database persistence."""
+
+    request_started = time.perf_counter()
 
     yield _sse({
         "type": "meta",
@@ -400,33 +435,29 @@ async def _stream_unified_response(
                 "Unified intelligence returned an empty response."
             )
 
-        assistant_row = await _save_message(
-            conversation_id=conversation_id,
-            user_id=user_id,
-            role="assistant",
-            content=generated_text,
-            model_version="jojo-unified",
-            current=current,
-        )
-
-        created_at = assistant_row.get("created_at")
-
-        if not created_at:
-            created_at = datetime.now(timezone.utc).isoformat()
-
-        logger.info(
-            "JOJO external response generated using providers: %s",
-            result.get("providers_used", []),
-        )
-
+        # Deliver the generated answer before waiting for Supabase.
         yield _sse({
             "type": "token",
             "text": generated_text,
         })
 
+        assistant_id, created_at = await _persist_streamed_assistant(
+            conversation_id=conversation_id,
+            user_id=user_id,
+            content=generated_text,
+            model_version="jojo-unified",
+            current=current,
+        )
+
+        logger.info(
+            "JOJO external response delivered in %.3fs using providers: %s",
+            time.perf_counter() - request_started,
+            result.get("providers_used", []),
+        )
+
         yield _sse({
             "type": "done",
-            "id": str(assistant_row.get("id") or uuid4()),
+            "id": assistant_id,
             "conversation_id": conversation_id,
             "message": {
                 "role": "assistant",
