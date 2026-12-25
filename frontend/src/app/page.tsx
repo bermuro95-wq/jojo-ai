@@ -17,6 +17,20 @@ type Message = {
   content: string;
 };
 
+type Conversation = {
+  id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+};
+
+type ConversationMessage = {
+  id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  created_at: string;
+};
+
 type StreamEvent = {
   type?: string;
   text?: string;
@@ -28,7 +42,7 @@ type StreamEvent = {
 };
 
 const API_URL =
-  process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+  process.env.NEXT_PUBLIC_API_URL || "http://localhost:8010";
 
 const WELCOME_MESSAGE =
   "Welcome to JOJO. I'm here to help you explore ideas, solve problems, learn new things, and get work done. What would you like to work on today?";
@@ -54,6 +68,9 @@ export default function ChatPage() {
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
   const [conversationId, setConversationId] = useState<string | null>(null);
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState("");
 
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [liveMode, setLiveMode] = useState(false);
@@ -115,6 +132,126 @@ export default function ChatPage() {
 
     if (connection) connection.close();
   }, []);
+
+  const refreshConversations = useCallback(async () => {
+    if (!session) {
+      setConversations([]);
+      return;
+    }
+
+    try {
+      const token = await getAccessToken();
+      const response = await fetch(`${API_URL}/api/v1/conversations`, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${token}` },
+        cache: "no-store",
+      });
+
+      if (!response.ok) {
+        throw new Error(`Unable to load chat history (HTTP ${response.status}).`);
+      }
+
+      const data = (await response.json()) as Conversation[];
+      setConversations(Array.isArray(data) ? data : []);
+      setHistoryError("");
+    } catch (error) {
+      setHistoryError(
+        error instanceof Error ? error.message : "Unable to load chat history."
+      );
+    }
+  }, [getAccessToken, session]);
+
+  const openConversation = useCallback(async (id: string) => {
+    if (loadingRef.current) return;
+
+    setHistoryLoading(true);
+    setHistoryError("");
+    stopSpeaking();
+    stopLiveSession();
+
+    try {
+      const token = await getAccessToken();
+      const response = await fetch(
+        `${API_URL}/api/v1/conversations/${encodeURIComponent(id)}/messages`,
+        {
+          method: "GET",
+          headers: { Authorization: `Bearer ${token}` },
+          cache: "no-store",
+        }
+      );
+
+      if (!response.ok) {
+        throw new Error(`Unable to open conversation (HTTP ${response.status}).`);
+      }
+
+      const rows = (await response.json()) as ConversationMessage[];
+      const restored: Message[] = (Array.isArray(rows) ? rows : [])
+        .filter((row) => row.role === "user" || row.role === "assistant" || row.role === "system")
+        .map((row) => ({
+          id: row.id,
+          role: row.role,
+          content: row.content,
+        }));
+
+      setConversationId(id);
+      setMessages(
+        restored.length
+          ? restored
+          : [{ id: "welcome", role: "assistant", content: WELCOME_MESSAGE }]
+      );
+      setInput("");
+      setVoiceError("");
+      setSidebarOpen(false);
+    } catch (error) {
+      setHistoryError(
+        error instanceof Error ? error.message : "Unable to open conversation."
+      );
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, [getAccessToken, stopLiveSession, stopSpeaking]);
+
+  const deleteConversation = useCallback(async (id: string) => {
+    if (loadingRef.current) return;
+    if (!window.confirm("Delete this conversation? This cannot be undone.")) return;
+
+    setHistoryError("");
+    try {
+      const token = await getAccessToken();
+      const response = await fetch(
+        `${API_URL}/api/v1/conversations/${encodeURIComponent(id)}`,
+        {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${token}` },
+        }
+      );
+
+      if (!response.ok && response.status !== 204) {
+        throw new Error(`Unable to delete conversation (HTTP ${response.status}).`);
+      }
+
+      if (conversationId === id) {
+        setConversationId(null);
+        setMessages([{ id: "welcome", role: "assistant", content: WELCOME_MESSAGE }]);
+        setInput("");
+      }
+
+      await refreshConversations();
+    } catch (error) {
+      setHistoryError(
+        error instanceof Error ? error.message : "Unable to delete conversation."
+      );
+    }
+  }, [conversationId, getAccessToken, refreshConversations]);
+
+  useEffect(() => {
+    if (session) {
+      void refreshConversations();
+    } else {
+      setConversations([]);
+      setHistoryError("");
+    }
+  }, [session, refreshConversations]);
 
   const startLiveMicrophone = useCallback(async () => {
     if (!liveModeRef.current || loadingRef.current) return;
@@ -511,6 +648,7 @@ export default function ChatPage() {
       } finally {
         loadingRef.current = false;
         setLoading(false);
+        void refreshConversations();
       }
     },
     [
@@ -522,6 +660,7 @@ export default function ChatPage() {
       getAccessToken,
       playElevenLabsSpeech,
       startLiveMicrophone,
+      refreshConversations,
     ]
   );
 
@@ -687,6 +826,7 @@ export default function ChatPage() {
     }
 
     setConversationId(null);
+    setConversations([]);
     setInput("");
     setMessages([
       {
@@ -878,14 +1018,70 @@ export default function ChatPage() {
           </button>
         </div>
 
-        <div className="px-5 pb-3 pt-2 text-[11px] font-semibold uppercase tracking-[0.14em] text-zinc-500">
-          Workspace
+        <div className="flex items-center justify-between px-5 pb-3 pt-2">
+          <span className="text-[11px] font-semibold uppercase tracking-[0.14em] text-zinc-500">
+            Your conversations
+          </span>
+          <button
+            type="button"
+            onClick={() => void refreshConversations()}
+            disabled={historyLoading}
+            className="text-xs text-zinc-500 transition hover:text-zinc-200 disabled:opacity-50"
+            aria-label="Refresh conversation history"
+          >
+            Refresh
+          </button>
         </div>
 
-        <div className="px-3">
-          <div className="flex items-center gap-3 rounded-xl bg-violet-500/10 px-4 py-3 text-sm text-violet-200">
-            <span>◈</span>
-            <span>Current conversation</span>
+        {historyError && (
+          <p className="mx-3 mb-2 rounded-lg border border-red-500/20 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+            {historyError}
+          </p>
+        )}
+
+        <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
+          {historyLoading && (
+            <p className="px-3 py-2 text-xs text-zinc-500">Loading conversation...</p>
+          )}
+
+          {!historyLoading && conversations.length === 0 && (
+            <p className="px-3 py-2 text-xs leading-5 text-zinc-500">
+              Your saved conversations will appear here.
+            </p>
+          )}
+
+          <div className="space-y-1">
+            {conversations.map((conversation) => (
+              <div
+                key={conversation.id}
+                className={`group flex items-center gap-1 rounded-xl transition ${
+                  conversationId === conversation.id
+                    ? "bg-violet-500/10 text-violet-200"
+                    : "text-zinc-300 hover:bg-white/[0.05]"
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => void openConversation(conversation.id)}
+                  disabled={loading || historyLoading}
+                  title={conversation.title}
+                  className="min-w-0 flex-1 truncate px-3 py-2.5 text-left text-sm disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <span className="mr-2 text-zinc-500">◈</span>
+                  {conversation.title || "New conversation"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void deleteConversation(conversation.id)}
+                  disabled={loading || historyLoading}
+                  aria-label={`Delete ${conversation.title || "conversation"}`}
+                  title="Delete conversation"
+                  className="mr-1 rounded-lg px-2 py-1.5 text-xs text-zinc-500 opacity-100 transition hover:bg-red-500/10 hover:text-red-300 sm:opacity-0 sm:group-hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-30"
+                >
+                  ×
+                </button>
+              </div>
+            ))}
           </div>
         </div>
 
