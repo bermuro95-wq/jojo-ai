@@ -1,9 +1,8 @@
 
-"""JOJO chat API with unified intelligence and Supabase persistence."""
+"""JOJO Gemini-only chat API with real-time streaming and Supabase persistence."""
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import time
@@ -14,14 +13,8 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from starlette.concurrency import run_in_threadpool
 
 from app.core.auth import AuthenticatedUser, get_current_user
-from app.core.config import settings
-from app.services.inference import (
-    InferenceUnavailableError,
-    get_generator,
-)
 from app.services.supabase import supabase
 from app.services.unified_intelligence import (
     UnifiedIntelligenceError,
@@ -53,13 +46,11 @@ He has also been involved in BRICS machine learning and big data competition act
 
 He believes technology should not only be consumed but also understood, developed, and created.
 
-JOJO AI is one of his most ambitious projects. He is developing JOJO as an independent conversational AI, with its own Transformer architecture, tokenizer, training datasets, training pipeline, backend, and memory capabilities.
-
-His development work has involved Python, PyTorch, Hugging Face tools, FastAPI, Supabase, GitHub, and cloud training environments.
+JOJO AI is one of his ambitious projects. It is being developed as an independent conversational AI with its own architecture, tokenizer, training pipeline, backend, and memory capabilities. Gemini is currently the external engine used to generate conversational responses.
 
 His ambition is to build useful technology, improve his knowledge of AI and software engineering, contribute to cybersecurity, and support technological innovation in Ethiopia and Africa.
 
-He values continuous learning, experimentation, practical problem-solving, and building real working systems.
+He values continuous learning, practical problem-solving, and building real working systems.
 
 WHEN PEOPLE ASK ABOUT YOUR CREATOR
 
@@ -77,7 +68,7 @@ YOUR IDENTITY
 
 You are JOJO. Maintain one consistent identity and personality.
 
-Do not claim to be ChatGPT, Gemini, or Claude.
+Do not claim to be ChatGPT, Gemini, or Claude. Gemini is an underlying response-generation service, not your identity.
 
 Be honest about your architecture, training, capabilities, and external integrations. Never claim that an external model was trained by JOJO.
 
@@ -115,33 +106,12 @@ class ChatResponse(BaseModel):
     id: str
     conversation_id: str
     message: ChatMessage
-    model: str = "jojo-mini"
+    model: str = "jojo-gemini"
     created_at: str
 
 
 def _sse(event: dict) -> str:
     return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-
-
-def _build_conversation_prompt(messages: list[ChatMessage]) -> str:
-    if messages[-1].role != "user":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="The last message must be from the user.",
-        )
-
-    lines = [f"System: {JOJO_SYSTEM_PROMPT.strip()}"]
-
-    for message in messages:
-        if message.role == "system":
-            continue
-
-        if message.role == "user":
-            lines.append(f"\nUser: {message.content.strip()}")
-        elif message.role == "assistant":
-            lines.append(f"\nAssistant: {message.content.strip()}")
-
-    return "\n".join(lines) + "\nAssistant: "
 
 
 def _external_messages(messages: list[ChatMessage]) -> list[dict]:
@@ -243,165 +213,33 @@ async def _persist_streamed_assistant(
     conversation_id: str,
     user_id: str,
     content: str,
-    model_version: str,
     current: AuthenticatedUser,
 ) -> tuple[str, str]:
-    """Persist a streamed answer without making persistence a delivery gate."""
-
     assistant_id = str(uuid4())
     created_at = datetime.now(timezone.utc).isoformat()
 
     try:
-        assistant_row = await _save_message(
+        row = await _save_message(
             conversation_id=conversation_id,
             user_id=user_id,
             role="assistant",
             content=content,
-            model_version=model_version,
+            model_version="jojo-gemini",
             current=current,
         )
 
-        if assistant_row:
-            assistant_id = str(
-                assistant_row.get("id") or assistant_id
-            )
-            created_at = (
-                assistant_row.get("created_at") or created_at
-            )
+        assistant_id = str(row.get("id") or assistant_id)
+        created_at = row.get("created_at") or created_at
 
     except Exception:
         logger.exception(
-            "JOJO streamed its response, but Supabase persistence failed."
+            "Gemini response delivered, but Supabase persistence failed."
         )
 
     return assistant_id, created_at
 
 
-async def _stream_local_response(
-    *,
-    prompt: str,
-    max_tokens: int,
-    temperature: float,
-    conversation_id: str,
-    user_id: str,
-    current: AuthenticatedUser,
-):
-    """Stream responses from the independently trained local model."""
-
-    request_started = time.perf_counter()
-    generated_text = ""
-    stream = None
-    sentinel = object()
-
-    yield _sse({
-        "type": "meta",
-        "conversation_id": conversation_id,
-        "model": "jojo-mini",
-    })
-
-    def next_event():
-        try:
-            return next(stream)
-        except StopIteration:
-            return sentinel
-
-    try:
-        generator = get_generator()
-
-        stream = generator.generate_stream(
-            prompt=prompt,
-            max_new_tokens=max_tokens,
-            temperature=temperature,
-        )
-
-        while True:
-            event = await asyncio.to_thread(next_event)
-
-            if event is sentinel:
-                break
-
-            event_type = event.get("type")
-
-            if event_type == "text":
-                generated_text = event.get("text", "")
-
-                yield _sse({
-                    "type": "token",
-                    "text": generated_text,
-                })
-
-            elif event_type == "error":
-                logger.error(
-                    "JOJO local streaming failed: %s",
-                    event.get("error"),
-                )
-
-                yield _sse({
-                    "type": "error",
-                    "message": "JOJO could not generate a response.",
-                })
-                return
-
-            elif event_type == "done":
-                generated_text = event.get(
-                    "generated",
-                    generated_text,
-                ).strip()
-
-        if not generated_text:
-            yield _sse({
-                "type": "error",
-                "message": "JOJO generated an empty response.",
-            })
-            return
-
-        assistant_id, created_at = await _persist_streamed_assistant(
-            conversation_id=conversation_id,
-            user_id=user_id,
-            content=generated_text,
-            model_version="jojo-mini",
-            current=current,
-        )
-
-        logger.info(
-            "JOJO local streaming completed in %.3fs",
-            time.perf_counter() - request_started,
-        )
-
-        yield _sse({
-            "type": "done",
-            "id": assistant_id,
-            "conversation_id": conversation_id,
-            "message": {
-                "role": "assistant",
-                "content": generated_text,
-            },
-            "model": "jojo-mini",
-            "created_at": created_at,
-        })
-
-    except InferenceUnavailableError:
-        logger.exception("JOJO local inference is unavailable.")
-
-        yield _sse({
-            "type": "error",
-            "message": "JOJO's local model is currently unavailable.",
-        })
-
-    except asyncio.CancelledError:
-        logger.info("JOJO streaming client disconnected.")
-        raise
-
-    except Exception:
-        logger.exception("JOJO local streaming response failed.")
-
-        yield _sse({
-            "type": "error",
-            "message": "JOJO could not complete the response.",
-        })
-
-
-async def _stream_unified_response(
+async def _stream_gemini_response(
     *,
     messages: list[ChatMessage],
     max_tokens: int,
@@ -410,49 +248,53 @@ async def _stream_unified_response(
     user_id: str,
     current: AuthenticatedUser,
 ):
-    """Deliver unified AI responses before attempting database persistence."""
+    """Stream Gemini text chunks directly to the client."""
 
-    request_started = time.perf_counter()
+    started = time.perf_counter()
+    generated_parts: list[str] = []
 
     yield _sse({
         "type": "meta",
         "conversation_id": conversation_id,
-        "model": "jojo-unified",
+        "model": "jojo-gemini",
     })
 
     try:
-        result = await unified_intelligence.generate_reply(
+        async for chunk in unified_intelligence.stream_reply(
             messages=_external_messages(messages),
             system_prompt=JOJO_SYSTEM_PROMPT,
             max_tokens=max_tokens,
             temperature=temperature,
-        )
+        ):
+            if not chunk:
+                continue
 
-        generated_text = result.get("content", "").strip()
+            generated_parts.append(chunk)
+
+            # Deliver each chunk immediately instead of waiting
+            # for Gemini to finish generating the entire response.
+            yield _sse({
+                "type": "token",
+                "text": chunk,
+            })
+
+        generated_text = "".join(generated_parts).strip()
 
         if not generated_text:
             raise UnifiedIntelligenceError(
-                "Unified intelligence returned an empty response."
+                "Gemini returned an empty response."
             )
-
-        # Deliver the generated answer before waiting for Supabase.
-        yield _sse({
-            "type": "token",
-            "text": generated_text,
-        })
 
         assistant_id, created_at = await _persist_streamed_assistant(
             conversation_id=conversation_id,
             user_id=user_id,
             content=generated_text,
-            model_version="jojo-unified",
             current=current,
         )
 
         logger.info(
-            "JOJO external response delivered in %.3fs using providers: %s",
-            time.perf_counter() - request_started,
-            result.get("providers_used", []),
+            "JOJO Gemini streaming completed in %.3fs.",
+            time.perf_counter() - started,
         )
 
         yield _sse({
@@ -463,21 +305,28 @@ async def _stream_unified_response(
                 "role": "assistant",
                 "content": generated_text,
             },
-            "model": result.get("model", "jojo-unified"),
+            "model": "jojo-gemini",
             "created_at": created_at,
         })
 
-    except asyncio.CancelledError:
-        logger.info("JOJO external streaming client disconnected.")
-        raise
-
-    except Exception:
-        logger.exception("JOJO external intelligence failed.")
+    except UnifiedIntelligenceError:
+        logger.exception("JOJO Gemini streaming failed.")
 
         yield _sse({
             "type": "error",
             "message": (
-                "JOJO's external AI service could not generate a response. "
+                "JOJO is temporarily unable to generate a response. "
+                "Please try again shortly."
+            ),
+        })
+
+    except Exception:
+        logger.exception("Unexpected JOJO streaming error.")
+
+        yield _sse({
+            "type": "error",
+            "message": (
+                "JOJO could not complete the response. "
                 "Please try again shortly."
             ),
         })
@@ -492,7 +341,7 @@ async def chat(
     request: ChatRequest,
     current: AuthenticatedUser = Depends(get_current_user),
 ):
-    """Generate and persist a JOJO assistant response."""
+    """Generate and persist a Gemini-powered JOJO response."""
 
     request_started = time.perf_counter()
 
@@ -507,10 +356,22 @@ async def chat(
             detail="At least one user message is required.",
         )
 
+    if request.messages[-1].role != "user":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The last message must be from the user.",
+        )
+
+    external_messages = _external_messages(request.messages)
+
+    if not external_messages:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No valid conversation messages were provided.",
+        )
+
     user_id = current.user["id"]
     latest_user_message = user_messages[-1].content
-
-    prompt = _build_conversation_prompt(request.messages)
 
     conversation_id = await _get_or_create_conversation(
         conversation_id=request.conversation_id,
@@ -528,128 +389,84 @@ async def chat(
     )
 
     if request.stream:
-        if settings.JOJO_EXTERNAL_AI_ENABLED:
-            response_stream = _stream_unified_response(
-                messages=request.messages,
-                max_tokens=request.max_tokens,
-                temperature=request.temperature,
-                conversation_id=conversation_id,
-                user_id=user_id,
-                current=current,
-            )
-        else:
-            response_stream = _stream_local_response(
-                prompt=prompt,
-                max_tokens=request.max_tokens,
-                temperature=request.temperature,
-                conversation_id=conversation_id,
-                user_id=user_id,
-                current=current,
-            )
+        response_stream = _stream_gemini_response(
+            messages=request.messages,
+            max_tokens=request.max_tokens,
+            temperature=request.temperature,
+            conversation_id=conversation_id,
+            user_id=user_id,
+            current=current,
+        )
 
         return StreamingResponse(
             response_stream,
             media_type="text/event-stream",
             headers={
-                "Cache-Control": "no-cache",
+                "Cache-Control": "no-cache, no-transform",
                 "Connection": "keep-alive",
                 "X-Accel-Buffering": "no",
             },
         )
 
-    stage_started = time.perf_counter()
+    generation_started = time.perf_counter()
 
-    if settings.JOJO_EXTERNAL_AI_ENABLED:
-        try:
-            result = await unified_intelligence.generate_reply(
-                messages=_external_messages(request.messages),
-                system_prompt=JOJO_SYSTEM_PROMPT,
-                max_tokens=request.max_tokens,
-                temperature=request.temperature,
+    try:
+        result = await unified_intelligence.generate_reply(
+            messages=external_messages,
+            system_prompt=JOJO_SYSTEM_PROMPT,
+            max_tokens=request.max_tokens,
+            temperature=request.temperature,
+        )
+
+        generated_text = result.get("content", "").strip()
+
+        if not generated_text:
+            raise UnifiedIntelligenceError(
+                "Gemini returned an empty response."
             )
 
-            generated_text = result.get("content", "").strip()
-            model_name = result.get("model", "jojo-unified")
+    except UnifiedIntelligenceError as exc:
+        logger.exception("JOJO Gemini generation failed.")
 
-            if not generated_text:
-                raise UnifiedIntelligenceError(
-                    "Unified intelligence returned an empty response."
-                )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=(
+                "JOJO is temporarily unable to generate a response. "
+                "Please try again shortly."
+            ),
+        ) from exc
 
-        except Exception as exc:
-            logger.exception("JOJO external intelligence failed.")
+    except Exception as exc:
+        logger.exception("Unexpected JOJO Gemini generation error.")
 
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=(
-                    "JOJO's external AI service could not generate "
-                    "a response. Please try again shortly."
-                ),
-            ) from exc
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="JOJO could not complete the response.",
+        ) from exc
 
-    else:
-        try:
-            generator = get_generator()
-
-            result = await run_in_threadpool(
-                generator.generate,
-                prompt=prompt,
-                max_new_tokens=request.max_tokens,
-                temperature=request.temperature,
-            )
-
-            generated_text = result.get("generated", "").strip()
-            model_name = result.get("model", "jojo-mini")
-
-            if not generated_text:
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="JOJO generated an empty response.",
-                )
-
-        except InferenceUnavailableError as exc:
-            logger.exception("JOJO local inference is unavailable.")
-
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="JOJO's local model is currently unavailable.",
-            ) from exc
-
-        except HTTPException:
-            raise
-
-        except Exception as exc:
-            logger.exception("JOJO local generation failed.")
-
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="JOJO could not generate a response.",
-            ) from exc
-
-    generation_time = time.perf_counter() - stage_started
+    generation_time = time.perf_counter() - generation_started
 
     assistant_row = await _save_message(
         conversation_id=conversation_id,
         user_id=user_id,
         role="assistant",
         content=generated_text,
-        model_version=model_name,
+        model_version="jojo-gemini",
         current=current,
     )
 
     total_time = time.perf_counter() - request_started
 
     logger.info(
-        "JOJO chat completed: generation=%.3fs total=%.3fs model=%s",
+        "JOJO Gemini chat completed: generation=%.3fs total=%.3fs",
         generation_time,
         total_time,
-        model_name,
     )
 
-    created_at = assistant_row.get("created_at")
-
-    if not created_at:
-        created_at = datetime.now(timezone.utc).isoformat()
+    created_at = (
+        assistant_row.get("created_at")
+        or datetime.now(timezone.utc).isoformat()
+    )
 
     return ChatResponse(
         id=str(assistant_row.get("id") or uuid4()),
@@ -658,6 +475,6 @@ async def chat(
             role="assistant",
             content=generated_text,
         ),
-        model=model_name,
+        model="jojo-gemini",
         created_at=created_at,
     )
