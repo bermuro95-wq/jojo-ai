@@ -1,5 +1,3 @@
-
-
 "use client";
 
 import { useState, useRef, useEffect, useCallback } from "react";
@@ -32,6 +30,9 @@ type StreamEvent = {
 const API_URL =
   process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
+const WELCOME_MESSAGE =
+  "Welcome to JOJO. I'm here to help you explore ideas, solve problems, learn new things, and get work done. What would you like to work on today?";
+
 export default function ChatPage() {
   const [session, setSession] = useState<Session | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
@@ -46,8 +47,7 @@ export default function ChatPage() {
     {
       id: "welcome",
       role: "assistant",
-      content:
-        "Hello. I am JOJO — an independent AI under active development. My core language model is trained from random initialization. Ask me anything, or explore the platform.",
+      content: WELCOME_MESSAGE,
     },
   ]);
 
@@ -61,6 +61,8 @@ export default function ChatPage() {
   const [liveTranscript, setLiveTranscript] = useState("");
   const [voiceError, setVoiceError] = useState("");
   const [speakingId, setSpeakingId] = useState<string | null>(null);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const connectionRef = useRef<RealtimeConnection | null>(null);
@@ -80,7 +82,7 @@ export default function ChatPage() {
     if (error) throw error;
 
     if (!currentSession?.access_token) {
-      throw new Error("Your session expired. Please log in again.");
+      throw new Error("Your session has expired. Please sign in again.");
     }
 
     return currentSession.access_token;
@@ -111,14 +113,116 @@ export default function ChatPage() {
     const connection = connectionRef.current;
     connectionRef.current = null;
 
-    if (connection) {
-      connection.close();
-    }
+    if (connection) connection.close();
   }, []);
+
+  const startLiveMicrophone = useCallback(async () => {
+    if (!liveModeRef.current || loadingRef.current) return;
+
+    if (connectionRef.current) {
+      connectionRef.current.close();
+      connectionRef.current = null;
+    }
+
+    try {
+      setVoiceError("");
+      setLiveTranscript("");
+
+      const accessToken = await getAccessToken();
+
+      const tokenResponse = await fetch(
+        `${API_URL}/api/v1/voice/token`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+          },
+        }
+      );
+
+      if (!tokenResponse.ok) {
+        throw new Error(
+          `Unable to start voice session (HTTP ${tokenResponse.status}).`
+        );
+      }
+
+      const tokenData = await tokenResponse.json();
+
+      if (!liveModeRef.current) return;
+
+      const connection = Scribe.connect({
+        token: tokenData.token,
+        modelId: "scribe_v3_live",
+        commitStrategy: CommitStrategy.VAD,
+        microphone: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+
+      connectionRef.current = connection;
+
+      connection.on(RealtimeEvents.OPEN, () => {
+        if (liveModeRef.current) setIsListening(true);
+      });
+
+      connection.on(RealtimeEvents.PARTIAL_TRANSCRIPT, (event) => {
+        if (liveModeRef.current) {
+          setLiveTranscript(event.text || "");
+        }
+      });
+
+      connection.on(RealtimeEvents.COMMITTED_TRANSCRIPT, (event) => {
+        const transcript = event.text?.trim();
+
+        if (
+          !transcript ||
+          !liveModeRef.current ||
+          transcriptLockRef.current
+        ) return;
+
+        transcriptLockRef.current = true;
+        setLiveTranscript("");
+
+        const currentConnection = connectionRef.current;
+        connectionRef.current = null;
+        currentConnection?.close();
+
+        setIsListening(false);
+
+        void sendMessage(transcript).finally(() => {
+          transcriptLockRef.current = false;
+        });
+      });
+
+      connection.on(RealtimeEvents.ERROR, () => {
+        setVoiceError("Voice transcription encountered an error.");
+      });
+
+      connection.on(RealtimeEvents.AUTH_ERROR, () => {
+        setVoiceError("Voice authentication failed. Please try again.");
+      });
+
+      connection.on(RealtimeEvents.CLOSE, () => {
+        if (connectionRef.current === connection) {
+          connectionRef.current = null;
+          setIsListening(false);
+        }
+      });
+    } catch (error) {
+      setIsListening(false);
+      setVoiceError(
+        error instanceof Error
+          ? error.message
+          : "Unable to access the microphone."
+      );
+    }
+  }, [getAccessToken]);
 
   const playElevenLabsSpeech = useCallback(
     async (text: string, messageId: string) => {
-      if (!voiceEnabled) return;
+      if (!voiceEnabled || !text.trim()) return;
 
       try {
         const token = await getAccessToken();
@@ -133,7 +237,7 @@ export default function ChatPage() {
         });
 
         if (!response.ok) {
-          throw new Error(`Voice service returned HTTP ${response.status}`);
+          throw new Error(`Voice service returned HTTP ${response.status}.`);
         }
 
         const audioBlob = await response.blob();
@@ -151,9 +255,7 @@ export default function ChatPage() {
         const audio = new Audio(audioUrl);
         audioRef.current = audio;
 
-        audio.onplay = () => {
-          setSpeakingId(messageId);
-        };
+        audio.onplay = () => setSpeakingId(messageId);
 
         audio.onended = () => {
           if (audioRef.current === audio) {
@@ -175,7 +277,7 @@ export default function ChatPage() {
           if (audioRef.current === audio) {
             audioRef.current = null;
             setSpeakingId(null);
-            setVoiceError("Could not play JOJO's voice response.");
+            setVoiceError("Unable to play the voice response.");
 
             if (audioUrlRef.current === audioUrl) {
               URL.revokeObjectURL(audioUrl);
@@ -190,11 +292,11 @@ export default function ChatPage() {
         setVoiceError(
           error instanceof Error
             ? error.message
-            : "Could not generate JOJO voice."
+            : "Unable to generate voice response."
         );
       }
     },
-    [getAccessToken, stopSpeaking, voiceEnabled]
+    [getAccessToken, stopSpeaking, voiceEnabled, startLiveMicrophone]
   );
 
   const sendMessage = useCallback(
@@ -216,7 +318,6 @@ export default function ChatPage() {
       };
 
       const assistantId = crypto.randomUUID();
-
       const updatedMessages = [...messages, userMsg];
 
       setMessages([
@@ -256,7 +357,7 @@ export default function ChatPage() {
           const errorData = await response.json().catch(() => null);
           throw new Error(
             errorData?.detail ||
-              `Chat request failed: HTTP ${response.status}`
+              `Chat request failed (HTTP ${response.status}).`
           );
         }
 
@@ -267,9 +368,7 @@ export default function ChatPage() {
         const contentType = response.headers.get("content-type") || "";
 
         if (!contentType.includes("text/event-stream")) {
-          throw new Error(
-            "The server did not return a streaming response. Check the backend deployment."
-          );
+          throw new Error("The server returned an invalid response format.");
         }
 
         const reader = response.body.getReader();
@@ -285,16 +384,14 @@ export default function ChatPage() {
             .filter((line) => line.startsWith("data:"))
             .map((line) => line.slice(5).trimStart());
 
-          if (dataLines.length === 0) return;
-
-          const dataText = dataLines.join("\n");
+          if (!dataLines.length) return;
 
           let event: StreamEvent;
 
           try {
-            event = JSON.parse(dataText) as StreamEvent;
+            event = JSON.parse(dataLines.join("\n")) as StreamEvent;
           } catch {
-            throw new Error("JOJO received an invalid streaming event.");
+            throw new Error("JOJO received an invalid response event.");
           }
 
           if (event.type === "meta") {
@@ -320,14 +417,10 @@ export default function ChatPage() {
           }
 
           if (event.type === "error") {
-            const errorMessage =
-              typeof event.error === "string"
-                ? event.error
-                : typeof event.message === "string"
-                  ? event.message
-                  : "The streaming response failed.";
-
-            throw new Error(errorMessage);
+            throw new Error(
+              event.error || event.message?.toString() ||
+                "The response could not be generated."
+            );
           }
 
           if (event.type === "done") {
@@ -364,7 +457,6 @@ export default function ChatPage() {
         try {
           while (true) {
             const { value, done } = await reader.read();
-
             if (done) break;
 
             buffer += decoder.decode(value, { stream: true });
@@ -373,11 +465,8 @@ export default function ChatPage() {
             let separatorIndex = buffer.indexOf("\n\n");
 
             while (separatorIndex !== -1) {
-              const block = buffer.slice(0, separatorIndex);
+              processEvent(buffer.slice(0, separatorIndex));
               buffer = buffer.slice(separatorIndex + 2);
-
-              processEvent(block);
-
               separatorIndex = buffer.indexOf("\n\n");
             }
           }
@@ -385,21 +474,17 @@ export default function ChatPage() {
           buffer += decoder.decode();
           buffer = buffer.replace(/\r\n/g, "\n");
 
-          if (buffer.trim()) {
-            processEvent(buffer);
-          }
+          if (buffer.trim()) processEvent(buffer);
         } finally {
           reader.releaseLock();
         }
 
         if (!completed) {
-          throw new Error(
-            "JOJO's response stream ended before completion. Please try again."
-          );
+          throw new Error("The response ended before completion. Please retry.");
         }
 
         if (!assistantText.trim()) {
-          throw new Error("JOJO completed the request without generating text.");
+          throw new Error("JOJO returned an empty response.");
         }
 
         if (voiceEnabled) {
@@ -416,15 +501,13 @@ export default function ChatPage() {
             item.id === assistantId
               ? {
                   ...item,
-                  content: `JOJO connection error: ${message}`,
+                  content: `I couldn't complete that request. ${message}`,
                 }
               : item
           )
         );
 
-        if (liveModeRef.current) {
-          setVoiceError(message);
-        }
+        if (liveModeRef.current) setVoiceError(message);
       } finally {
         loadingRef.current = false;
         setLoading(false);
@@ -438,119 +521,9 @@ export default function ChatPage() {
       voiceEnabled,
       getAccessToken,
       playElevenLabsSpeech,
+      startLiveMicrophone,
     ]
   );
-
-  const startLiveMicrophone = useCallback(async () => {
-    if (!liveModeRef.current || loadingRef.current) return;
-
-    if (connectionRef.current) {
-      connectionRef.current.close();
-      connectionRef.current = null;
-    }
-
-    try {
-      setVoiceError("");
-      setLiveTranscript("");
-
-      const accessToken = await getAccessToken();
-
-      const tokenResponse = await fetch(
-        `${API_URL}/api/v1/voice/token`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-          },
-        }
-      );
-
-      if (!tokenResponse.ok) {
-        throw new Error(
-          `Could not start voice session: HTTP ${tokenResponse.status}`
-        );
-      }
-
-      const tokenData = await tokenResponse.json();
-
-      if (!liveModeRef.current) return;
-
-      const connection = Scribe.connect({
-        token: tokenData.token,
-        modelId: "scribe_v3_live",
-        commitStrategy: CommitStrategy.VAD,
-        microphone: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-
-      connectionRef.current = connection;
-
-      connection.on(RealtimeEvents.OPEN, () => {
-        if (liveModeRef.current) {
-          setIsListening(true);
-        }
-      });
-
-      connection.on(RealtimeEvents.PARTIAL_TRANSCRIPT, (event) => {
-        if (liveModeRef.current) {
-          setLiveTranscript(event.text || "");
-        }
-      });
-
-      connection.on(RealtimeEvents.COMMITTED_TRANSCRIPT, (event) => {
-        const transcript = event.text?.trim();
-
-        if (
-          !transcript ||
-          !liveModeRef.current ||
-          transcriptLockRef.current
-        ) {
-          return;
-        }
-
-        transcriptLockRef.current = true;
-        setLiveTranscript("");
-
-        const currentConnection = connectionRef.current;
-        connectionRef.current = null;
-
-        if (currentConnection) {
-          currentConnection.close();
-        }
-
-        setIsListening(false);
-
-        void sendMessage(transcript).finally(() => {
-          transcriptLockRef.current = false;
-        });
-      });
-
-      connection.on(RealtimeEvents.ERROR, () => {
-        setVoiceError("Live transcription encountered an error.");
-      });
-
-      connection.on(RealtimeEvents.AUTH_ERROR, () => {
-        setVoiceError("ElevenLabs voice authentication failed.");
-      });
-
-      connection.on(RealtimeEvents.CLOSE, () => {
-        if (connectionRef.current === connection) {
-          connectionRef.current = null;
-          setIsListening(false);
-        }
-      });
-    } catch (error) {
-      setIsListening(false);
-      setVoiceError(
-        error instanceof Error
-          ? error.message
-          : "Could not start live microphone."
-      );
-    }
-  }, [getAccessToken, sendMessage]);
 
   const startLiveSession = useCallback(async () => {
     if (!session) return;
@@ -563,12 +536,42 @@ export default function ChatPage() {
     await startLiveMicrophone();
   }, [session, startLiveMicrophone, stopSpeaking]);
 
+  function stopLiveSessionAndVoice() {
+    stopLiveSession();
+    stopSpeaking();
+  }
+
   function toggleLiveSession() {
     if (liveModeRef.current) {
-      stopLiveSession();
-      stopSpeaking();
+      stopLiveSessionAndVoice();
     } else {
       void startLiveSession();
+    }
+  }
+
+  function startNewChat() {
+    stopSpeaking();
+    stopLiveSession();
+    setConversationId(null);
+    setMessages([
+      {
+        id: "welcome",
+        role: "assistant",
+        content: WELCOME_MESSAGE,
+      },
+    ]);
+    setInput("");
+    setVoiceError("");
+    setSidebarOpen(false);
+  }
+
+  async function copyMessage(message: Message) {
+    try {
+      await navigator.clipboard.writeText(message.content);
+      setCopiedId(message.id);
+      window.setTimeout(() => setCopiedId(null), 1800);
+    } catch {
+      setVoiceError("Unable to copy this response.");
     }
   }
 
@@ -581,9 +584,7 @@ export default function ChatPage() {
 
       if (!active) return;
 
-      if (error) {
-        setAuthError(error.message);
-      }
+      if (error) setAuthError(error.message);
 
       setSession(data.session);
       setAuthLoading(false);
@@ -594,9 +595,7 @@ export default function ChatPage() {
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((_event, newSession) => {
-      if (active) {
-        setSession(newSession);
-      }
+      if (active) setSession(newSession);
     });
 
     return () => {
@@ -605,7 +604,6 @@ export default function ChatPage() {
       subscription.unsubscribe();
 
       liveModeRef.current = false;
-
       connectionRef.current?.close();
       connectionRef.current = null;
 
@@ -644,10 +642,10 @@ export default function ChatPage() {
 
         if (!data.session) {
           setAuthNotice(
-            "Account created. Check your email to confirm your account, then log in."
+            "Your account has been created. Check your email to verify your address before signing in."
           );
         } else {
-          setAuthNotice("Account created successfully.");
+          setAuthNotice("Your account is ready.");
         }
       } else {
         const { error } = await supabase.auth.signInWithPassword({
@@ -657,13 +655,13 @@ export default function ChatPage() {
 
         if (error) throw error;
 
-        setAuthNotice("Successfully logged in.");
+        setAuthNotice("You are signed in.");
         setConversationId(null);
         setMessages([
           {
             id: "welcome",
             role: "assistant",
-            content: "Hello! I'm JOJO. How can I help you today?",
+            content: WELCOME_MESSAGE,
           },
         ]);
       }
@@ -694,336 +692,500 @@ export default function ChatPage() {
       {
         id: "welcome",
         role: "assistant",
-        content:
-          "Hello. I am JOJO — an independent AI under active development.",
+        content: WELCOME_MESSAGE,
       },
     ]);
   }
 
   if (authLoading) {
     return (
-      <main className="min-h-screen flex items-center justify-center bg-gray-950 text-gray-300">
-        Checking your JOJO session...
+      <main className="flex min-h-screen items-center justify-center bg-[#101014] text-sm text-zinc-400">
+        <div className="flex items-center gap-3">
+          <div className="h-7 w-7 animate-pulse rounded-xl bg-violet-600" />
+          Preparing your workspace...
+        </div>
       </main>
     );
   }
 
   if (!session) {
     return (
-      <main className="min-h-screen flex items-center justify-center bg-gray-950 px-4 py-10">
-        <div className="w-full max-w-md rounded-2xl border border-gray-800 bg-gray-900 p-8 shadow-xl">
-          <div className="mb-8 text-center">
-            <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-jojo-500 to-jojo-700 text-xl font-bold text-white">
+      <main className="flex min-h-screen items-center justify-center bg-[#101014] px-5 py-10 text-zinc-100">
+        <div className="w-full max-w-md">
+          <div className="mb-10 text-center">
+            <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-2xl bg-violet-600 text-2xl font-bold shadow-xl shadow-violet-950/40">
               J
             </div>
-
-            <h1 className="text-2xl font-bold text-white">JOJO AI</h1>
-
-            <p className="mt-2 text-sm text-gray-400">
-              Your independent conversational AI
+            <h1 className="text-3xl font-semibold tracking-tight">JOJO</h1>
+            <p className="mt-2 text-sm text-zinc-400">
+              Your intelligent AI assistant
             </p>
           </div>
 
-          <div className="mb-6 grid grid-cols-2 gap-2 rounded-xl bg-gray-950 p-1">
-            <button
-              type="button"
-              onClick={() => {
-                setAuthMode("login");
-                setAuthError("");
-                setAuthNotice("");
-              }}
-              className={`rounded-lg py-2 text-sm font-medium ${
-                authMode === "login"
-                  ? "bg-jojo-600 text-white"
-                  : "text-gray-400 hover:text-white"
-              }`}
-            >
-              Log in
-            </button>
+          <div className="rounded-3xl border border-white/10 bg-[#19191f] p-7 shadow-2xl sm:p-9">
+            <div className="mb-7">
+              <h2 className="text-xl font-semibold">
+                {authMode === "login" ? "Welcome back" : "Create your account"}
+              </h2>
+              <p className="mt-2 text-sm text-zinc-400">
+                {authMode === "login"
+                  ? "Sign in to continue your conversations."
+                  : "Get started with your JOJO account."}
+              </p>
+            </div>
 
-            <button
-              type="button"
-              onClick={() => {
-                setAuthMode("signup");
-                setAuthError("");
-                setAuthNotice("");
-              }}
-              className={`rounded-lg py-2 text-sm font-medium ${
-                authMode === "signup"
-                  ? "bg-jojo-600 text-white"
-                  : "text-gray-400 hover:text-white"
-              }`}
-            >
-              Create account
-            </button>
+            <div className="mb-6 grid grid-cols-2 rounded-xl bg-[#101014] p-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode("login");
+                  setAuthError("");
+                  setAuthNotice("");
+                }}
+                className={`rounded-lg py-2.5 text-sm font-medium transition ${
+                  authMode === "login"
+                    ? "bg-[#303039] text-white"
+                    : "text-zinc-400 hover:text-white"
+                }`}
+              >
+                Sign in
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode("signup");
+                  setAuthError("");
+                  setAuthNotice("");
+                }}
+                className={`rounded-lg py-2.5 text-sm font-medium transition ${
+                  authMode === "signup"
+                    ? "bg-[#303039] text-white"
+                    : "text-zinc-400 hover:text-white"
+                }`}
+              >
+                Create account
+              </button>
+            </div>
+
+            <form onSubmit={handleAuth} className="space-y-5">
+              <div>
+                <label className="mb-2 block text-sm font-medium text-zinc-300">
+                  Email address
+                </label>
+                <input
+                  type="email"
+                  required
+                  autoComplete="email"
+                  value={email}
+                  onChange={(event) => setEmail(event.target.value)}
+                  placeholder="name@example.com"
+                  className="w-full rounded-xl border border-white/10 bg-[#101014] px-4 py-3.5 text-sm text-white outline-none transition placeholder:text-zinc-600 focus:border-violet-500 focus:ring-2 focus:ring-violet-500/20"
+                />
+              </div>
+
+              <div>
+                <label className="mb-2 block text-sm font-medium text-zinc-300">
+                  Password
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  autoComplete={
+                    authMode === "login" ? "current-password" : "new-password"
+                  }
+                  value={password}
+                  onChange={(event) => setPassword(event.target.value)}
+                  placeholder="Enter your password"
+                  className="w-full rounded-xl border border-white/10 bg-[#101014] px-4 py-3.5 text-sm text-white outline-none transition placeholder:text-zinc-600 focus:border-violet-500 focus:ring-2 focus:ring-violet-500/20"
+                />
+              </div>
+
+              {authError && (
+                <p className="rounded-xl border border-red-500/20 bg-red-500/10 p-3 text-sm text-red-300">
+                  {authError}
+                </p>
+              )}
+
+              {authNotice && (
+                <p className="rounded-xl border border-emerald-500/20 bg-emerald-500/10 p-3 text-sm text-emerald-300">
+                  {authNotice}
+                </p>
+              )}
+
+              <button
+                type="submit"
+                disabled={authSubmitting}
+                className="w-full rounded-xl bg-violet-600 px-4 py-3.5 text-sm font-semibold text-white transition hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {authSubmitting
+                  ? "Please wait..."
+                  : authMode === "login"
+                    ? "Sign in to JOJO"
+                    : "Create account"}
+              </button>
+            </form>
+
+            <p className="mt-7 text-center text-xs text-zinc-500">
+              Your account is protected by secure authentication.
+            </p>
           </div>
-
-          <form onSubmit={handleAuth} className="space-y-4">
-            <div>
-              <label className="mb-2 block text-sm text-gray-300">
-                Email address
-              </label>
-
-              <input
-                type="email"
-                required
-                autoComplete="email"
-                value={email}
-                onChange={(event) => setEmail(event.target.value)}
-                placeholder="you@example.com"
-                className="w-full rounded-xl border border-gray-700 bg-gray-950 px-4 py-3 text-sm text-white outline-none focus:ring-2 focus:ring-jojo-500"
-              />
-            </div>
-
-            <div>
-              <label className="mb-2 block text-sm text-gray-300">
-                Password
-              </label>
-
-              <input
-                type="password"
-                required
-                minLength={6}
-                autoComplete={
-                  authMode === "login" ? "current-password" : "new-password"
-                }
-                value={password}
-                onChange={(event) => setPassword(event.target.value)}
-                placeholder="At least 6 characters"
-                className="w-full rounded-xl border border-gray-700 bg-gray-950 px-4 py-3 text-sm text-white outline-none focus:ring-2 focus:ring-jojo-500"
-              />
-            </div>
-
-            {authError && (
-              <p className="rounded-lg border border-red-900 bg-red-950/40 p-3 text-sm text-red-300">
-                {authError}
-              </p>
-            )}
-
-            {authNotice && (
-              <p className="rounded-lg border border-green-900 bg-green-950/40 p-3 text-sm text-green-300">
-                {authNotice}
-              </p>
-            )}
-
-            <button
-              type="submit"
-              disabled={authSubmitting}
-              className="w-full rounded-xl bg-jojo-600 px-4 py-3 text-sm font-semibold text-white transition hover:bg-jojo-500 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {authSubmitting
-                ? "Please wait..."
-                : authMode === "login"
-                  ? "Log in to JOJO"
-                  : "Create my account"}
-            </button>
-          </form>
-
-          <p className="mt-6 text-center text-xs text-gray-500">
-            Secure authentication powered by Supabase.
-          </p>
         </div>
       </main>
     );
   }
 
-  return (
-    <div className="mx-auto flex h-screen max-w-4xl flex-col bg-gray-950 text-gray-100">
-      <header className="flex items-center justify-between border-b border-gray-800 px-6 py-4">
-        <div className="flex items-center gap-3">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-jojo-500 to-jojo-700 text-sm font-bold text-white">
-            J
-          </div>
+  const hasConversation = messages.some((message) => message.role === "user");
 
-          <div>
-            <h1 className="text-lg font-semibold tracking-tight">JOJO AI</h1>
-            <p className="text-xs text-gray-500">Independent · Experimental</p>
+  return (
+    <div className="flex h-[100dvh] overflow-hidden bg-[#101014] text-zinc-100">
+      {sidebarOpen && (
+        <button
+          aria-label="Close navigation"
+          onClick={() => setSidebarOpen(false)}
+          className="fixed inset-0 z-30 bg-black/60 md:hidden"
+        />
+      )}
+
+      <aside
+        className={`fixed inset-y-0 left-0 z-40 flex w-[270px] flex-col border-r border-white/[0.07] bg-[#17171c] transition-transform duration-200 md:static md:translate-x-0 ${
+          sidebarOpen ? "translate-x-0" : "-translate-x-full"
+        }`}
+      >
+        <div className="flex h-[68px] items-center justify-between px-5">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-violet-600 text-sm font-bold">
+              J
+            </div>
+            <span className="text-lg font-semibold tracking-tight">JOJO</span>
+          </div>
+          <button
+            onClick={() => setSidebarOpen(false)}
+            className="rounded-lg p-2 text-zinc-400 hover:bg-white/5 md:hidden"
+            aria-label="Close sidebar"
+          >
+            ×
+          </button>
+        </div>
+
+        <div className="px-3 pb-4 pt-3">
+          <button
+            onClick={startNewChat}
+            className="flex w-full items-center gap-3 rounded-xl border border-white/10 bg-white/[0.04] px-4 py-3 text-sm font-medium text-zinc-200 transition hover:bg-white/[0.08]"
+          >
+            <span className="text-lg">＋</span>
+            New chat
+          </button>
+        </div>
+
+        <div className="px-5 pb-3 pt-2 text-[11px] font-semibold uppercase tracking-[0.14em] text-zinc-500">
+          Workspace
+        </div>
+
+        <div className="px-3">
+          <div className="flex items-center gap-3 rounded-xl bg-violet-500/10 px-4 py-3 text-sm text-violet-200">
+            <span>◈</span>
+            <span>Current conversation</span>
           </div>
         </div>
 
-        <div className="flex items-center gap-3">
-          <span className="hidden max-w-40 truncate text-xs text-gray-400 sm:block">
-            {session.user.email}
-          </span>
-
-          <span className="rounded-full bg-gray-800 px-2 py-1 text-xs text-gray-400">
-            jojo-mini
-          </span>
+        <div className="mt-auto border-t border-white/[0.07] p-3">
+          <div className="mb-3 flex items-center gap-3 rounded-xl px-3 py-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-zinc-700 text-sm font-semibold">
+              {(session.user.email || "U").charAt(0).toUpperCase()}
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-sm font-medium text-zinc-200">
+                {session.user.email}
+              </p>
+              <p className="mt-0.5 text-xs text-zinc-500">JOJO account</p>
+            </div>
+          </div>
 
           <button
             onClick={handleLogout}
-            className="rounded-lg border border-gray-700 px-3 py-2 text-xs text-gray-300 hover:bg-gray-800"
+            className="w-full rounded-xl px-3 py-2.5 text-left text-sm text-zinc-400 transition hover:bg-white/5 hover:text-white"
           >
-            Log out
+            ↪ Sign out
           </button>
         </div>
-      </header>
+      </aside>
 
-      <main className="flex-1 space-y-4 overflow-y-auto px-4 py-6">
-        {messages.map((message) => (
-          <div
-            key={message.id}
-            className={`flex ${
-              message.role === "user" ? "justify-end" : "justify-start"
-            }`}
-          >
-            <div
-              className={`max-w-[80%] rounded-2xl px-4 py-3 text-sm leading-relaxed ${
-                message.role === "user"
-                  ? "bg-jojo-600 text-white"
-                  : "border border-gray-800 bg-gray-900 text-gray-200"
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="flex h-[68px] shrink-0 items-center justify-between border-b border-white/[0.07] px-4 sm:px-6">
+          <div className="flex items-center gap-3">
+            <button
+              onClick={() => setSidebarOpen(true)}
+              className="rounded-lg p-2 text-zinc-400 hover:bg-white/5 md:hidden"
+              aria-label="Open navigation"
+            >
+              ☰
+            </button>
+            <div>
+              <h1 className="text-sm font-semibold text-zinc-100">
+                JOJO Assistant
+              </h1>
+              <p className="text-xs text-zinc-500">
+                Intelligent assistance for your work and ideas
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => {
+                if (voiceEnabled) stopSpeaking();
+                setVoiceEnabled((previous) => !previous);
+              }}
+              className={`rounded-lg border px-3 py-2 text-xs font-medium transition ${
+                voiceEnabled
+                  ? "border-violet-500/30 bg-violet-500/10 text-violet-200"
+                  : "border-white/10 text-zinc-400 hover:bg-white/5"
               }`}
             >
-              <div>{message.content}</div>
+              {voiceEnabled ? "Voice on" : "Voice off"}
+            </button>
+          </div>
+        </header>
 
-              {message.role === "assistant" && message.id !== "welcome" && (
-                <div className="mt-3 flex items-center gap-3 border-t border-gray-700 pt-2">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      speakingId === message.id
-                        ? stopSpeaking()
-                        : void playElevenLabsSpeech(
-                            message.content,
-                            message.id
-                          )
-                    }
-                    className="text-xs text-gray-400 hover:text-white"
-                    title="Play response"
-                  >
-                    {speakingId === message.id ? "Stop" : "Listen"}
-                  </button>
+        <main className="flex-1 overflow-y-auto">
+          <div className="mx-auto flex min-h-full w-full max-w-4xl flex-col px-4 pb-8 pt-8 sm:px-7">
+            {!hasConversation && (
+              <div className="flex flex-1 flex-col items-center justify-center pb-16 text-center">
+                <div className="mb-7 flex h-16 w-16 items-center justify-center rounded-[22px] bg-violet-600 text-2xl font-bold shadow-xl shadow-violet-950/30">
+                  J
+                </div>
+
+                <h2 className="text-3xl font-semibold tracking-tight text-white sm:text-4xl">
+                  How can I help you today?
+                </h2>
+
+                <p className="mt-4 max-w-lg text-sm leading-7 text-zinc-400">
+                  Ask a question, explore an idea, write something, or work
+                  through a challenge. Let's get started.
+                </p>
+
+                <div className="mt-9 grid w-full max-w-2xl grid-cols-1 gap-3 sm:grid-cols-2">
+                  {[
+                    {
+                      title: "Learn something new",
+                      description: "Understand a topic step by step.",
+                      prompt: "Help me understand a new topic step by step.",
+                    },
+                    {
+                      title: "Write and create",
+                      description: "Develop ideas and improve your writing.",
+                      prompt: "Help me develop and improve a piece of writing.",
+                    },
+                    {
+                      title: "Solve a problem",
+                      description: "Think through a challenge with me.",
+                      prompt: "Help me analyze and solve a problem.",
+                    },
+                    {
+                      title: "Build something",
+                      description: "Plan a project or explore an idea.",
+                      prompt: "Help me plan and build a software project.",
+                    },
+                  ].map((item) => (
+                    <button
+                      key={item.title}
+                      onClick={() => setInput(item.prompt)}
+                      className="rounded-2xl border border-white/[0.09] bg-[#19191f] p-4 text-left transition hover:border-violet-500/40 hover:bg-[#202027]"
+                    >
+                      <p className="text-sm font-medium text-zinc-200">
+                        {item.title}
+                      </p>
+                      <p className="mt-1.5 text-xs leading-5 text-zinc-500">
+                        {item.description}
+                      </p>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="space-y-8">
+              {messages.map((message) => (
+                <article key={message.id} className="group">
+                  {message.role === "user" ? (
+                    <div className="flex justify-end">
+                      <div className="max-w-[88%] rounded-3xl rounded-br-lg bg-[#292932] px-5 py-3.5 text-sm leading-7 text-zinc-100 sm:max-w-[78%]">
+                        <div className="whitespace-pre-wrap break-words">
+                          {message.content}
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex gap-3 sm:gap-4">
+                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-violet-600 text-xs font-bold text-white">
+                        J
+                      </div>
+
+                      <div className="min-w-0 flex-1 pt-1">
+                        <p className="mb-2 text-xs font-semibold text-zinc-300">
+                          JOJO
+                        </p>
+
+                        {message.content ? (
+                          <div className="whitespace-pre-wrap break-words text-sm leading-8 text-zinc-200">
+                            {message.content}
+                          </div>
+                        ) : loading ? (
+                          <div className="flex items-center gap-2 py-2 text-sm text-zinc-500">
+                            <span className="flex gap-1">
+                              <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-violet-400" />
+                              <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-violet-400 [animation-delay:120ms]" />
+                              <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-violet-400 [animation-delay:240ms]" />
+                            </span>
+                            Generating response...
+                          </div>
+                        ) : null}
+
+                        {message.id !== "welcome" && message.content && (
+                          <div className="mt-3 flex items-center gap-1 opacity-100 transition sm:opacity-0 sm:group-hover:opacity-100">
+                            <button
+                              onClick={() => void copyMessage(message)}
+                              className="rounded-lg px-2.5 py-1.5 text-xs text-zinc-500 transition hover:bg-white/5 hover:text-zinc-200"
+                            >
+                              {copiedId === message.id ? "Copied" : "Copy"}
+                            </button>
+                            <button
+                              onClick={() =>
+                                speakingId === message.id
+                                  ? stopSpeaking()
+                                  : void playElevenLabsSpeech(
+                                      message.content,
+                                      message.id
+                                    )
+                              }
+                              className="rounded-lg px-2.5 py-1.5 text-xs text-zinc-500 transition hover:bg-white/5 hover:text-zinc-200"
+                            >
+                              {speakingId === message.id ? "Stop audio" : "Listen"}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </article>
+              ))}
+
+              {liveTranscript && (
+                <div className="flex justify-end">
+                  <div className="max-w-[85%] rounded-2xl border border-violet-500/30 bg-violet-500/10 px-4 py-3 text-sm text-violet-200">
+                    <p className="mb-1 text-xs text-violet-400">
+                      Voice input
+                    </p>
+                    {liveTranscript}
+                  </div>
                 </div>
               )}
             </div>
+
+            <div ref={bottomRef} />
           </div>
-        ))}
+        </main>
 
-        {liveTranscript && (
-          <div className="flex justify-end">
-            <div className="max-w-[80%] rounded-2xl border border-jojo-600/50 bg-jojo-600/10 px-4 py-3 text-sm text-jojo-200">
-              <p className="mb-1 text-xs text-jojo-400">Hearing you...</p>
-              {liveTranscript}
-            </div>
-          </div>
-        )}
+        <footer className="shrink-0 px-3 pb-4 pt-3 sm:px-6 sm:pb-6">
+          <div className="mx-auto max-w-4xl">
+            {(voiceError || authError) && (
+              <div className="mb-3 rounded-xl border border-red-500/20 bg-red-500/10 px-4 py-3 text-xs text-red-300">
+                {voiceError || authError}
+              </div>
+            )}
 
-        {loading && (
-          <div className="flex justify-start">
-            <div className="rounded-2xl border border-gray-800 bg-gray-900 px-4 py-3 text-sm text-gray-400">
-              JOJO is thinking...
-            </div>
-          </div>
-        )}
-
-        <div ref={bottomRef} />
-      </main>
-
-      <footer className="border-t border-gray-800 px-4 py-4">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-3">
-            <button
-              type="button"
-              onClick={() => {
-                if (voiceEnabled) {
-                  stopSpeaking();
-                }
-                setVoiceEnabled((previous) => !previous);
-              }}
-              className={`rounded-lg border px-3 py-2 text-xs ${
-                voiceEnabled
-                  ? "border-jojo-600 bg-jojo-600/20 text-jojo-300"
-                  : "border-gray-700 text-gray-400"
-              }`}
-            >
-              {voiceEnabled ? "AI voice ON" : "AI voice OFF"}
-            </button>
-
-            {speakingId && (
-              <button
-                type="button"
-                onClick={() => {
-                  stopSpeaking();
-                  if (liveModeRef.current) {
-                    void startLiveMicrophone();
+            <div className="rounded-[26px] border border-white/10 bg-[#1b1b22] p-2 shadow-2xl shadow-black/20 transition focus-within:border-violet-500/40">
+              <textarea
+                value={input}
+                onChange={(event) => setInput(event.target.value)}
+                onKeyDown={(event) => {
+                  if (
+                    event.key === "Enter" &&
+                    !event.shiftKey &&
+                    !event.nativeEvent.isComposing
+                  ) {
+                    event.preventDefault();
+                    void sendMessage();
                   }
                 }}
-                className="text-xs text-red-400 hover:text-red-300"
-              >
-                Interrupt voice
-              </button>
+                placeholder="Message JOJO..."
+                rows={2}
+                className="max-h-40 min-h-[52px] w-full resize-none bg-transparent px-4 py-3 text-sm leading-6 text-white outline-none placeholder:text-zinc-500"
+                disabled={loading}
+              />
+
+              <div className="flex items-center justify-between px-2 pb-1">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={toggleLiveSession}
+                    disabled={loading && !liveMode}
+                    className={`rounded-xl px-3 py-2 text-xs font-medium transition ${
+                      liveMode
+                        ? "bg-red-500/15 text-red-300 hover:bg-red-500/25"
+                        : "text-zinc-400 hover:bg-white/5 hover:text-zinc-200"
+                    }`}
+                  >
+                    {isListening
+                      ? "● Listening"
+                      : liveMode
+                        ? "End voice"
+                        : "Voice"}
+                  </button>
+
+                  {speakingId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        stopSpeaking();
+                        if (liveModeRef.current) {
+                          void startLiveMicrophone();
+                        }
+                      }}
+                      className="rounded-lg px-2 py-2 text-xs text-red-300 hover:bg-red-500/10"
+                    >
+                      Interrupt
+                    </button>
+                  )}
+                </div>
+
+                <button
+                  onClick={() => void sendMessage()}
+                  disabled={loading || !input.trim()}
+                  className="flex h-10 w-10 items-center justify-center rounded-xl bg-violet-600 text-lg font-semibold text-white transition hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-30"
+                  aria-label="Send message"
+                >
+                  ↑
+                </button>
+              </div>
+            </div>
+
+            <p className="mt-3 text-center text-[11px] text-zinc-600">
+              JOJO can make mistakes. Verify important information.
+            </p>
+
+            {liveMode && (
+              <div className="mt-2 flex items-center justify-center gap-2 text-xs text-violet-300">
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    isListening ? "animate-pulse bg-red-400" : "bg-violet-400"
+                  }`}
+                />
+                {isListening
+                  ? "Listening for your voice"
+                  : "Voice conversation is active"}
+                <button
+                  onClick={stopLiveSessionAndVoice}
+                  className="ml-2 text-zinc-500 hover:text-white"
+                >
+                  End
+                </button>
+              </div>
             )}
           </div>
-
-          <span
-            className={`text-xs ${
-              isListening
-                ? "animate-pulse text-red-400"
-                : liveMode
-                  ? "text-jojo-300"
-                  : "text-gray-500"
-            }`}
-          >
-            {isListening
-              ? "Listening..."
-              : liveMode
-                ? "Live conversation active"
-                : "Live conversation off"}
-          </span>
-        </div>
-
-        <div className="mb-3">
-          <button
-            type="button"
-            onClick={toggleLiveSession}
-            disabled={loading && !liveMode}
-            className={`w-full rounded-xl border px-4 py-3 text-sm font-semibold transition ${
-              liveMode
-                ? "border-red-500 bg-red-600 text-white hover:bg-red-500"
-                : "border-jojo-600 bg-jojo-600/20 text-jojo-300 hover:bg-jojo-600/40"
-            } disabled:cursor-not-allowed disabled:opacity-50`}
-          >
-            {liveMode
-              ? "End live conversation"
-              : "Start live conversation"}
-          </button>
-        </div>
-
-        <div className="flex gap-2">
-          <input
-            type="text"
-            value={input}
-            onChange={(event) => setInput(event.target.value)}
-            onKeyDown={(event) =>
-              event.key === "Enter" &&
-              !event.shiftKey &&
-              void sendMessage()
-            }
-            placeholder="Message JOJO..."
-            className="min-w-0 flex-1 rounded-xl border border-gray-700 bg-gray-900 px-4 py-3 text-sm outline-none focus:ring-2 focus:ring-jojo-500 placeholder:text-gray-600"
-            disabled={loading}
-          />
-
-          <button
-            onClick={() => void sendMessage()}
-            disabled={loading || !input.trim()}
-            className="rounded-xl bg-jojo-600 px-5 py-3 text-sm font-medium text-white transition hover:bg-jojo-500 disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            Send
-          </button>
-        </div>
-
-        {voiceError && (
-          <p className="mt-2 text-center text-xs text-red-400">
-            {voiceError}
-          </p>
-        )}
-
-        <p className="mt-2 text-center text-xs text-gray-600">
-          Live voice: ElevenLabs Scribe transcription and ElevenLabs speech.
-          JOJO generates the responses. Microphone access requires permission.
-        </p>
-      </footer>
+        </footer>
+      </div>
     </div>
   );
 }
