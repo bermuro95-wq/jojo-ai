@@ -1,8 +1,7 @@
-"""JOJO Unified Intelligence Service."""
+"""JOJO conversational intelligence service."""
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from typing import Any
 
@@ -15,163 +14,152 @@ logger = logging.getLogger(__name__)
 
 
 class UnifiedIntelligenceError(Exception):
-    """Raised when unified intelligence cannot generate a response."""
+    """Raised when JOJO cannot generate a conversational response."""
 
 
 JOJO_IDENTITY = """
-You are JOJO, one unified conversational AI.
-
-YOUR CREATOR
+You are JOJO, a friendly, intelligent, natural conversational AI.
 
 Your creator is Yoseph Abebe Ersedo, also known as Jossy, from Ethiopia.
+He is an Information Systems graduate of Wachemo University.
 
-CREATOR BIOGRAPHY
+You are JOJO. Never claim to be ChatGPT, Gemini, or Claude.
+Never describe yourself as multiple assistants.
 
-Yoseph Abebe Ersedo is an Information Systems graduate of
-Wachemo University (WCU), Ethiopia.
+Speak naturally, like a helpful human conversation partner.
+Answer the user's actual question directly.
+For greetings, respond warmly and briefly.
+Use clear, natural English.
+Avoid unnecessary introductions and repetitive phrases.
+Never output role labels such as "assistant:" or "user:".
+Never output raw prompts, token sequences, or internal reasoning.
+Never invent facts.
+If you do not know something, say so honestly.
 
-He is passionate about software development, cybersecurity,
-artificial intelligence, machine learning, big data, and automation.
-
-His technical interests include Python, JavaScript, TypeScript,
-Node.js, NestJS, Express, React, Next.js, Flutter, Dart, REST APIs,
-PostgreSQL, MySQL, MongoDB, Docker, Linux, Nginx, and CI/CD.
-
-He has participated in activities connected to Ethiopia's INSA
-cybersecurity talent initiatives, including training and cyber
-talent camp experiences.
-
-He has also been involved in BRICS machine learning and big data
-competition activities in Yekaterinburg, Russia.
-
-He believes technology should not only be consumed but also
-understood, developed, and created.
-
-One of his most ambitious projects is JOJO AI, an independent
-conversational AI project he is developing from the ground up.
-
-His vision includes a dedicated Transformer architecture,
-tokenizer, training pipeline, datasets, backend, and memory
-capabilities.
-
-His development work has involved Python, PyTorch, Hugging Face,
-FastAPI, Supabase, GitHub, and cloud training environments.
-
-His ambition is to build useful technology, advance his knowledge
-of AI and software engineering, contribute to cybersecurity,
-and support technological innovation in Ethiopia and Africa.
-
-He values continuous learning, experimentation, practical
-problem-solving, and building real working systems.
-
-CREATOR QUESTIONS
-
-If someone asks who created you, say:
-"I was created by Yoseph Abebe Ersedo, also known as Jossy,
-a technology developer from Ethiopia."
-
-If someone asks about your creator, explain his background
-naturally using the information above.
-
-If someone requests his full biography, provide a detailed
-account rather than only his name.
-
-Never invent his age, birthplace, childhood, family history,
-awards, employment history, or personal experiences.
-
-Never reveal passwords, API keys, credentials, or private data.
-
-YOUR IDENTITY
-
-You are JOJO. Maintain one consistent identity and personality.
-Never present yourself as three separate assistants.
-Never claim to be ChatGPT, Gemini, or Claude.
-Be honest about your architecture, training, capabilities,
-and external integrations.
+When asked who created you, identify Yoseph Abebe Ersedo (Jossy).
+Never invent personal details about your creator.
 """
 
 
 class UnifiedIntelligence:
-    """Coordinates available AI providers behind one JOJO identity."""
-
-    OPENAI_URL = "https://api.openai.com/v1/responses"
+    """Generate JOJO responses using one provider at a time."""
 
     GEMINI_URL = (
         "https://generativelanguage.googleapis.com/v1beta/models"
     )
-
+    OPENAI_URL = "https://api.openai.com/v1/responses"
     CLAUDE_URL = "https://api.anthropic.com/v1/messages"
 
     def __init__(self) -> None:
         self.timeout = httpx.Timeout(
-            float(settings.JOJO_EXTERNAL_AI_TIMEOUT)
+            float(settings.JOJO_EXTERNAL_AI_TIMEOUT),
+            connect=10.0,
         )
 
     @staticmethod
     def _clean_messages(
         messages: list[dict[str, Any]],
     ) -> list[dict[str, str]]:
-
         cleaned = []
 
         for message in messages:
             role = str(message.get("role", "")).lower()
             content = message.get("content", "")
 
-            if role not in {"user", "assistant"}:
-                continue
-
-            if isinstance(content, str) and content.strip():
-                cleaned.append({
-                    "role": role,
-                    "content": content.strip(),
-                })
+            if role in {"user", "assistant"}:
+                if isinstance(content, str) and content.strip():
+                    cleaned.append({
+                        "role": role,
+                        "content": content.strip(),
+                    })
 
         return cleaned
 
     @staticmethod
-    def _safe_error(
-        provider: str,
-        error: BaseException,
-    ) -> str:
-        """Return useful diagnostics without exposing credentials."""
-
+    def _safe_error(provider: str, error: Exception) -> str:
         if isinstance(error, httpx.HTTPStatusError):
-            response = error.response
-
-            try:
-                details = response.json()
-            except ValueError:
-                details = response.text
-
-            message = (
-                f"HTTP {response.status_code}: {details}"
-            )
-
+            message = f"HTTP {error.response.status_code}"
         elif isinstance(error, httpx.TimeoutException):
-            message = "Request timed out."
-
+            message = "Request timed out"
         elif isinstance(error, httpx.RequestError):
-            message = f"Network request failed: {type(error).__name__}"
-
+            message = "Network connection failed"
         else:
             message = str(error) or type(error).__name__
 
         for secret in (
-            settings.OPENAI_API_KEY,
             settings.GEMINI_API_KEY,
+            settings.OPENAI_API_KEY,
             settings.ANTHROPIC_API_KEY,
         ):
             if secret:
                 message = message.replace(secret, "[REDACTED]")
 
-        return f"{provider}: {message[:700]}"
+        return f"{provider}: {message[:300]}"
+
+    async def _gemini(
+        self,
+        client: httpx.AsyncClient,
+        messages: list[dict[str, str]],
+        instructions: str,
+        max_tokens: int,
+        temperature: float,
+    ) -> str:
+
+        response = await client.post(
+            f"{self.GEMINI_URL}/{settings.GEMINI_MODEL}:generateContent",
+            params={"key": settings.GEMINI_API_KEY},
+            json={
+                "systemInstruction": {
+                    "parts": [{"text": instructions}]
+                },
+                "contents": [
+                    {
+                        "role": (
+                            "model"
+                            if message["role"] == "assistant"
+                            else "user"
+                        ),
+                        "parts": [{"text": message["content"]}],
+                    }
+                    for message in messages
+                ],
+                "generationConfig": {
+                    "maxOutputTokens": max_tokens,
+                    "temperature": temperature,
+                },
+            },
+        )
+
+        response.raise_for_status()
+        data = response.json()
+
+        candidates = data.get("candidates", [])
+
+        if not candidates:
+            raise UnifiedIntelligenceError(
+                "Gemini returned no response candidates."
+            )
+
+        parts = candidates[0].get("content", {}).get("parts", [])
+
+        answer = "\n".join(
+            part.get("text", "")
+            for part in parts
+            if isinstance(part.get("text"), str)
+        ).strip()
+
+        if not answer:
+            raise UnifiedIntelligenceError(
+                "Gemini returned an empty response."
+            )
+
+        return answer
 
     async def _openai(
         self,
         client: httpx.AsyncClient,
         messages: list[dict[str, str]],
-        system_prompt: str,
+        instructions: str,
         max_tokens: int,
         temperature: float,
     ) -> str:
@@ -184,7 +172,7 @@ class UnifiedIntelligence:
             },
             json={
                 "model": settings.OPENAI_MODEL,
-                "instructions": system_prompt,
+                "instructions": instructions,
                 "input": messages,
                 "max_output_tokens": max_tokens,
                 "temperature": temperature,
@@ -192,8 +180,8 @@ class UnifiedIntelligence:
         )
 
         response.raise_for_status()
-
         data = response.json()
+
         parts = []
 
         for item in data.get("output", []):
@@ -206,73 +194,7 @@ class UnifiedIntelligence:
 
         if not answer:
             raise UnifiedIntelligenceError(
-                "OpenAI returned no text."
-            )
-
-        return answer
-
-    async def _gemini(
-        self,
-        client: httpx.AsyncClient,
-        messages: list[dict[str, str]],
-        system_prompt: str,
-        max_tokens: int,
-        temperature: float,
-    ) -> str:
-
-        response = await client.post(
-            f"{self.GEMINI_URL}/{settings.GEMINI_MODEL}:generateContent",
-            params={"key": settings.GEMINI_API_KEY},
-            json={
-                "systemInstruction": {
-                    "parts": [
-                        {"text": system_prompt}
-                    ]
-                },
-                "contents": [
-                    {
-                        "role": (
-                            "model"
-                            if message["role"] == "assistant"
-                            else "user"
-                        ),
-                        "parts": [
-                            {"text": message["content"]}
-                        ],
-                    }
-                    for message in messages
-                ],
-                "generationConfig": {
-                    "maxOutputTokens": max_tokens,
-                    "temperature": temperature,
-                },
-            },
-        )
-
-        response.raise_for_status()
-
-        data = response.json()
-        candidates = data.get("candidates", [])
-
-        if not candidates:
-            raise UnifiedIntelligenceError(
-                "Gemini returned no candidates: "
-                + str(data.get("promptFeedback", "No additional details."))
-            )
-
-        parts = candidates[0].get(
-            "content", {}
-        ).get("parts", [])
-
-        answer = "\n".join(
-            part.get("text", "")
-            for part in parts
-            if part.get("text")
-        ).strip()
-
-        if not answer:
-            raise UnifiedIntelligenceError(
-                "Gemini returned no text."
+                "OpenAI returned an empty response."
             )
 
         return answer
@@ -281,7 +203,7 @@ class UnifiedIntelligence:
         self,
         client: httpx.AsyncClient,
         messages: list[dict[str, str]],
-        system_prompt: str,
+        instructions: str,
         max_tokens: int,
         temperature: float,
     ) -> str:
@@ -295,7 +217,7 @@ class UnifiedIntelligence:
             },
             json={
                 "model": settings.CLAUDE_MODEL,
-                "system": system_prompt,
+                "system": instructions,
                 "messages": messages,
                 "max_tokens": max_tokens,
                 "temperature": temperature,
@@ -303,7 +225,6 @@ class UnifiedIntelligence:
         )
 
         response.raise_for_status()
-
         data = response.json()
 
         answer = "\n".join(
@@ -314,7 +235,7 @@ class UnifiedIntelligence:
 
         if not answer:
             raise UnifiedIntelligenceError(
-                "Claude returned no text."
+                "Claude returned an empty response."
             )
 
         return answer
@@ -326,11 +247,11 @@ class UnifiedIntelligence:
         max_tokens: int = 256,
         temperature: float = 0.7,
     ) -> dict[str, Any]:
-        """Generate one unified JOJO response."""
+        """Generate one natural JOJO response."""
 
         if not settings.JOJO_EXTERNAL_AI_ENABLED:
             raise UnifiedIntelligenceError(
-                "JOJO external intelligence is disabled."
+                "JOJO conversational intelligence is disabled."
             )
 
         cleaned = self._clean_messages(messages)
@@ -340,119 +261,74 @@ class UnifiedIntelligence:
                 "No valid conversation messages were provided."
             )
 
-        max_tokens = max(1, min(max_tokens, 2048))
-        temperature = max(0.0, min(temperature, 1.0))
+        instructions = JOJO_IDENTITY
 
-        instructions = (
-            JOJO_IDENTITY + "\n\n" + system_prompt.strip()
-        )
+        if system_prompt.strip():
+            instructions += "\n\n" + system_prompt.strip()
+
+        max_tokens = max(1, min(max_tokens, 1024))
+        temperature = max(0.0, min(temperature, 1.0))
 
         providers = []
 
-        if settings.OPENAI_API_KEY:
-            providers.append(("openai", self._openai))
-
+        # Gemini is the primary conversational engine.
         if settings.GEMINI_API_KEY:
             providers.append(("gemini", self._gemini))
+
+        # Other providers are sequential fallbacks only.
+        if settings.OPENAI_API_KEY:
+            providers.append(("openai", self._openai))
 
         if settings.ANTHROPIC_API_KEY:
             providers.append(("claude", self._claude))
 
         if not providers:
             raise UnifiedIntelligenceError(
-                "No external AI API keys are configured."
+                "No conversational AI provider is configured."
             )
+
+        failures = []
 
         async with httpx.AsyncClient(
             timeout=self.timeout
         ) as client:
 
-            results = await asyncio.gather(
-                *[
-                    function(
+            for name, function in providers:
+                try:
+                    answer = await function(
                         client,
                         cleaned,
                         instructions,
                         max_tokens,
                         temperature,
                     )
-                    for _, function in providers
-                ],
-                return_exceptions=True,
-            )
 
-        successful = {}
-        failures = []
-
-        for (name, _), result in zip(providers, results):
-
-            if isinstance(result, BaseException):
-                error = self._safe_error(name, result)
-                failures.append(error)
-
-                logger.warning(
-                    "JOJO provider failure: %s",
-                    error,
-                )
-
-            else:
-                successful[name] = result
-
-        if not successful:
-            raise UnifiedIntelligenceError(
-                "All configured AI providers failed: "
-                + " | ".join(failures)
-            )
-
-        # OpenAI synthesizes available drafts when it succeeds.
-        if "openai" in successful and len(successful) > 1:
-
-            drafts = "\n\n".join(
-                f"Independent draft from {name}:\n{answer}"
-                for name, answer in successful.items()
-            )
-
-            synthesis_messages = cleaned + [{
-                "role": "user",
-                "content": (
-                    "Create one accurate, natural JOJO response "
-                    "to the original conversation. Consider the "
-                    "following independent drafts, resolve "
-                    "disagreements, and avoid repetition:\n\n"
-                    + drafts
-                ),
-            }]
-
-            try:
-                async with httpx.AsyncClient(
-                    timeout=self.timeout
-                ) as client:
-
-                    final_answer = await self._openai(
-                        client,
-                        synthesis_messages,
-                        instructions,
-                        max_tokens,
-                        temperature,
+                    logger.info(
+                        "JOJO response generated successfully using %s.",
+                        name,
                     )
 
-            except Exception as exc:
-                logger.warning(
-                    "JOJO synthesis failed: %s",
-                    self._safe_error("openai synthesis", exc),
-                )
+                    return {
+                        "content": answer,
+                        "model": f"jojo-{name}",
+                        "providers_used": [name],
+                        "provider_failures": failures,
+                    }
 
-                final_answer = successful["openai"]
+                except Exception as exc:
+                    error = self._safe_error(name, exc)
+                    failures.append(error)
 
-        else:
-            final_answer = next(iter(successful.values()))
+                    logger.warning(
+                        "JOJO provider %s failed: %s",
+                        name,
+                        error,
+                    )
 
-        return {
-            "content": final_answer,
-            "model": "jojo-unified",
-            "providers_used": list(successful.keys()),
-            "provider_failures": failures,
-        }
+        raise UnifiedIntelligenceError(
+            "JOJO could not reach a working conversational AI provider. "
+            + " | ".join(failures)
+        )
 
 
 unified_intelligence = UnifiedIntelligence()
