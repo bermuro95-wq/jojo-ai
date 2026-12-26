@@ -41,6 +41,8 @@ type StreamEvent = {
   generated?: string;
 };
 
+type AuthMode = "login" | "signup" | "forgot" | "reset";
+
 const API_URL =
   process.env.NEXT_PUBLIC_API_URL || "http://localhost:8010";
 
@@ -51,9 +53,17 @@ export default function ChatPage() {
   const [session, setSession] = useState<Session | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [authSubmitting, setAuthSubmitting] = useState(false);
-  const [authMode, setAuthMode] = useState<"login" | "signup">("login");
+
+  const [authMode, setAuthMode] = useState<AuthMode>("login");
+  const [authPanelOpen, setAuthPanelOpen] = useState(false);
+
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+
+  const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+
   const [authError, setAuthError] = useState("");
   const [authNotice, setAuthNotice] = useState("");
 
@@ -141,6 +151,7 @@ export default function ChatPage() {
 
     try {
       const token = await getAccessToken();
+
       const response = await fetch(`${API_URL}/api/v1/conversations`, {
         method: "GET",
         headers: { Authorization: `Bearer ${token}` },
@@ -148,101 +159,151 @@ export default function ChatPage() {
       });
 
       if (!response.ok) {
-        throw new Error(`Unable to load chat history (HTTP ${response.status}).`);
+        throw new Error(
+          `Unable to load chat history (HTTP ${response.status}).`
+        );
       }
 
       const data = (await response.json()) as Conversation[];
+
       setConversations(Array.isArray(data) ? data : []);
       setHistoryError("");
     } catch (error) {
       setHistoryError(
-        error instanceof Error ? error.message : "Unable to load chat history."
+        error instanceof Error
+          ? error.message
+          : "Unable to load chat history."
       );
     }
   }, [getAccessToken, session]);
 
-  const openConversation = useCallback(async (id: string) => {
-    if (loadingRef.current) return;
+  const openConversation = useCallback(
+    async (id: string) => {
+      if (!session || loadingRef.current) return;
 
-    setHistoryLoading(true);
-    setHistoryError("");
-    stopSpeaking();
-    stopLiveSession();
+      setHistoryLoading(true);
+      setHistoryError("");
 
-    try {
-      const token = await getAccessToken();
-      const response = await fetch(
-        `${API_URL}/api/v1/conversations/${encodeURIComponent(id)}/messages`,
-        {
-          method: "GET",
-          headers: { Authorization: `Bearer ${token}` },
-          cache: "no-store",
+      stopSpeaking();
+      stopLiveSession();
+
+      try {
+        const token = await getAccessToken();
+
+        const response = await fetch(
+          `${API_URL}/api/v1/conversations/${encodeURIComponent(id)}/messages`,
+          {
+            method: "GET",
+            headers: { Authorization: `Bearer ${token}` },
+            cache: "no-store",
+          }
+        );
+
+        if (!response.ok) {
+          throw new Error(
+            `Unable to open conversation (HTTP ${response.status}).`
+          );
         }
-      );
 
-      if (!response.ok) {
-        throw new Error(`Unable to open conversation (HTTP ${response.status}).`);
-      }
+        const rows = (await response.json()) as ConversationMessage[];
 
-      const rows = (await response.json()) as ConversationMessage[];
-      const restored: Message[] = (Array.isArray(rows) ? rows : [])
-        .filter((row) => row.role === "user" || row.role === "assistant" || row.role === "system")
-        .map((row) => ({
-          id: row.id,
-          role: row.role,
-          content: row.content,
-        }));
+        const restored: Message[] = (Array.isArray(rows) ? rows : [])
+          .filter(
+            (row) =>
+              row.role === "user" ||
+              row.role === "assistant" ||
+              row.role === "system"
+          )
+          .map((row) => ({
+            id: row.id,
+            role: row.role,
+            content: row.content,
+          }));
 
-      setConversationId(id);
-      setMessages(
-        restored.length
-          ? restored
-          : [{ id: "welcome", role: "assistant", content: WELCOME_MESSAGE }]
-      );
-      setInput("");
-      setVoiceError("");
-      setSidebarOpen(false);
-    } catch (error) {
-      setHistoryError(
-        error instanceof Error ? error.message : "Unable to open conversation."
-      );
-    } finally {
-      setHistoryLoading(false);
-    }
-  }, [getAccessToken, stopLiveSession, stopSpeaking]);
+        setConversationId(id);
 
-  const deleteConversation = useCallback(async (id: string) => {
-    if (loadingRef.current) return;
-    if (!window.confirm("Delete this conversation? This cannot be undone.")) return;
+        setMessages(
+          restored.length
+            ? restored
+            : [
+                {
+                  id: "welcome",
+                  role: "assistant",
+                  content: WELCOME_MESSAGE,
+                },
+              ]
+        );
 
-    setHistoryError("");
-    try {
-      const token = await getAccessToken();
-      const response = await fetch(
-        `${API_URL}/api/v1/conversations/${encodeURIComponent(id)}`,
-        {
-          method: "DELETE",
-          headers: { Authorization: `Bearer ${token}` },
-        }
-      );
-
-      if (!response.ok && response.status !== 204) {
-        throw new Error(`Unable to delete conversation (HTTP ${response.status}).`);
-      }
-
-      if (conversationId === id) {
-        setConversationId(null);
-        setMessages([{ id: "welcome", role: "assistant", content: WELCOME_MESSAGE }]);
         setInput("");
+        setVoiceError("");
+        setSidebarOpen(false);
+      } catch (error) {
+        setHistoryError(
+          error instanceof Error
+            ? error.message
+            : "Unable to open conversation."
+        );
+      } finally {
+        setHistoryLoading(false);
+      }
+    },
+    [getAccessToken, session, stopLiveSession, stopSpeaking]
+  );
+
+  const deleteConversation = useCallback(
+    async (id: string) => {
+      if (!session || loadingRef.current) return;
+
+      if (
+        !window.confirm(
+          "Delete this conversation? This cannot be undone."
+        )
+      ) {
+        return;
       }
 
-      await refreshConversations();
-    } catch (error) {
-      setHistoryError(
-        error instanceof Error ? error.message : "Unable to delete conversation."
-      );
-    }
-  }, [conversationId, getAccessToken, refreshConversations]);
+      setHistoryError("");
+
+      try {
+        const token = await getAccessToken();
+
+        const response = await fetch(
+          `${API_URL}/api/v1/conversations/${encodeURIComponent(id)}`,
+          {
+            method: "DELETE",
+            headers: { Authorization: `Bearer ${token}` },
+          }
+        );
+
+        if (!response.ok && response.status !== 204) {
+          throw new Error(
+            `Unable to delete conversation (HTTP ${response.status}).`
+          );
+        }
+
+        if (conversationId === id) {
+          setConversationId(null);
+          setMessages([
+            {
+              id: "welcome",
+              role: "assistant",
+              content: WELCOME_MESSAGE,
+            },
+          ]);
+          setInput("");
+        }
+
+        await refreshConversations();
+      } catch (error) {
+        setHistoryError(
+          error instanceof Error
+            ? error.message
+            : "Unable to delete conversation."
+        );
+      }
+    },
+    [conversationId, getAccessToken, refreshConversations, session]
+  );
 
   useEffect(() => {
     if (session) {
@@ -254,7 +315,7 @@ export default function ChatPage() {
   }, [session, refreshConversations]);
 
   const startLiveMicrophone = useCallback(async () => {
-    if (!liveModeRef.current || loadingRef.current) return;
+    if (!session || !liveModeRef.current || loadingRef.current) return;
 
     if (connectionRef.current) {
       connectionRef.current.close();
@@ -317,7 +378,9 @@ export default function ChatPage() {
           !transcript ||
           !liveModeRef.current ||
           transcriptLockRef.current
-        ) return;
+        ) {
+          return;
+        }
 
         transcriptLockRef.current = true;
         setLiveTranscript("");
@@ -349,17 +412,18 @@ export default function ChatPage() {
       });
     } catch (error) {
       setIsListening(false);
+
       setVoiceError(
         error instanceof Error
           ? error.message
           : "Unable to access the microphone."
       );
     }
-  }, [getAccessToken]);
+  }, [getAccessToken, session]);
 
   const playElevenLabsSpeech = useCallback(
     async (text: string, messageId: string) => {
-      if (!voiceEnabled || !text.trim()) return;
+      if (!session || !voiceEnabled || !text.trim()) return;
 
       try {
         const token = await getAccessToken();
@@ -374,7 +438,9 @@ export default function ChatPage() {
         });
 
         if (!response.ok) {
-          throw new Error(`Voice service returned HTTP ${response.status}.`);
+          throw new Error(
+            `Voice service returned HTTP ${response.status}.`
+          );
         }
 
         const audioBlob = await response.blob();
@@ -426,6 +492,7 @@ export default function ChatPage() {
         await audio.play();
       } catch (error) {
         setSpeakingId(null);
+
         setVoiceError(
           error instanceof Error
             ? error.message
@@ -433,14 +500,20 @@ export default function ChatPage() {
         );
       }
     },
-    [getAccessToken, stopSpeaking, voiceEnabled, startLiveMicrophone]
+    [
+      getAccessToken,
+      session,
+      startLiveMicrophone,
+      stopSpeaking,
+      voiceEnabled,
+    ]
   );
 
   const sendMessage = useCallback(
     async (overrideText?: string) => {
       const content = (overrideText ?? input).trim();
 
-      if (!content || loadingRef.current || !session) return;
+      if (!content || loadingRef.current) return;
 
       loadingRef.current = true;
       setLoading(true);
@@ -469,21 +542,28 @@ export default function ChatPage() {
       setInput("");
 
       try {
-        const accessToken = await getAccessToken();
+        // Guests send no authentication token.
+        // Signed-in users send their Supabase access token.
+        const accessToken = session ? await getAccessToken() : null;
+
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+        };
+
+        if (accessToken) {
+          headers.Authorization = `Bearer ${accessToken}`;
+        }
 
         const response = await fetch(`${API_URL}/api/v1/chat`, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${accessToken}`,
-            Accept: "text/event-stream",
-          },
+          headers,
           body: JSON.stringify({
             messages: updatedMessages.map((message) => ({
               role: message.role,
               content: message.content,
             })),
-            ...(conversationId
+            ...(session && conversationId
               ? { conversation_id: conversationId }
               : {}),
             stream: true,
@@ -492,6 +572,7 @@ export default function ChatPage() {
 
         if (!response.ok) {
           const errorData = await response.json().catch(() => null);
+
           throw new Error(
             errorData?.detail ||
               `Chat request failed (HTTP ${response.status}).`
@@ -532,9 +613,11 @@ export default function ChatPage() {
           }
 
           if (event.type === "meta") {
-            if (event.conversation_id) {
+            // Only authenticated chats should receive a saved conversation ID.
+            if (session && event.conversation_id) {
               setConversationId(event.conversation_id);
             }
+
             return;
           }
 
@@ -550,12 +633,14 @@ export default function ChatPage() {
                 )
               );
             }
+
             return;
           }
 
           if (event.type === "error") {
             throw new Error(
-              event.error || event.message?.toString() ||
+              event.error ||
+                event.message?.toString() ||
                 "The response could not be generated."
             );
           }
@@ -563,12 +648,13 @@ export default function ChatPage() {
           if (event.type === "done") {
             completed = true;
 
-            if (event.conversation_id) {
+            if (session && event.conversation_id) {
               setConversationId(event.conversation_id);
             }
 
             const finalMessage =
-              typeof event.message === "object" && event.message !== null
+              typeof event.message === "object" &&
+              event.message !== null
                 ? event.message
                 : null;
 
@@ -594,6 +680,7 @@ export default function ChatPage() {
         try {
           while (true) {
             const { value, done } = await reader.read();
+
             if (done) break;
 
             buffer += decoder.decode(value, { stream: true });
@@ -611,22 +698,27 @@ export default function ChatPage() {
           buffer += decoder.decode();
           buffer = buffer.replace(/\r\n/g, "\n");
 
-          if (buffer.trim()) processEvent(buffer);
+          if (buffer.trim()) {
+            processEvent(buffer);
+          }
         } finally {
           reader.releaseLock();
         }
 
         if (!completed) {
-          throw new Error("The response ended before completion. Please retry.");
+          throw new Error(
+            "The response ended before completion. Please retry."
+          );
         }
 
         if (!assistantText.trim()) {
           throw new Error("JOJO returned an empty response.");
         }
 
-        if (voiceEnabled) {
+        // Voice generation is available only to signed-in users.
+        if (voiceEnabled && session) {
           await playElevenLabsSpeech(assistantText, assistantId);
-        } else if (liveModeRef.current) {
+        } else if (liveModeRef.current && session) {
           void startLiveMicrophone();
         }
       } catch (error) {
@@ -644,10 +736,15 @@ export default function ChatPage() {
           )
         );
 
-        if (liveModeRef.current) setVoiceError(message);
+        if (liveModeRef.current) {
+          setVoiceError(message);
+        }
       } finally {
         loadingRef.current = false;
         setLoading(false);
+
+        // This clears guest history locally and refreshes saved history
+        // for authenticated users.
         void refreshConversations();
       }
     },
@@ -665,7 +762,12 @@ export default function ChatPage() {
   );
 
   const startLiveSession = useCallback(async () => {
-    if (!session) return;
+    if (!session) {
+      setAuthNotice("Sign in to use JOJO voice features.");
+      setAuthMode("login");
+      setAuthPanelOpen(true);
+      return;
+    }
 
     stopSpeaking();
     setVoiceError("");
@@ -691,7 +793,9 @@ export default function ChatPage() {
   function startNewChat() {
     stopSpeaking();
     stopLiveSession();
+
     setConversationId(null);
+
     setMessages([
       {
         id: "welcome",
@@ -699,9 +803,31 @@ export default function ChatPage() {
         content: WELCOME_MESSAGE,
       },
     ]);
+
     setInput("");
     setVoiceError("");
     setSidebarOpen(false);
+  }
+
+  function openAuth(mode: AuthMode = "login") {
+    setAuthMode(mode);
+    setAuthPanelOpen(true);
+    setAuthError("");
+    setAuthNotice("");
+    setPassword("");
+    setConfirmPassword("");
+    setShowPassword(false);
+    setShowConfirmPassword(false);
+    setSidebarOpen(false);
+  }
+
+  function continueAsGuest() {
+    setAuthPanelOpen(false);
+    setAuthMode("login");
+    setAuthError("");
+    setAuthNotice("");
+    setPassword("");
+    setConfirmPassword("");
   }
 
   async function copyMessage(message: Message) {
@@ -723,7 +849,9 @@ export default function ChatPage() {
 
       if (!active) return;
 
-      if (error) setAuthError(error.message);
+      if (error) {
+        setAuthError(error.message);
+      }
 
       setSession(data.session);
       setAuthLoading(false);
@@ -733,8 +861,26 @@ export default function ChatPage() {
 
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, newSession) => {
-      if (active) setSession(newSession);
+    } = supabase.auth.onAuthStateChange((event, newSession) => {
+      if (!active) return;
+
+      setSession(newSession);
+
+      if (event === "PASSWORD_RECOVERY") {
+        setAuthMode("reset");
+        setAuthPanelOpen(true);
+        setAuthError("");
+        setAuthNotice(
+          "Choose a new password for your JOJO account."
+        );
+        setPassword("");
+        setConfirmPassword("");
+      } else if (event === "SIGNED_IN") {
+        setAuthPanelOpen(false);
+        setAuthError("");
+      } else if (event === "SIGNED_OUT") {
+        setAuthPanelOpen(false);
+      }
     });
 
     return () => {
@@ -785,6 +931,15 @@ export default function ChatPage() {
           );
         } else {
           setAuthNotice("Your account is ready.");
+          setAuthPanelOpen(false);
+          setConversationId(null);
+          setMessages([
+            {
+              id: "welcome",
+              role: "assistant",
+              content: WELCOME_MESSAGE,
+            },
+          ]);
         }
       } else {
         const { error } = await supabase.auth.signInWithPassword({
@@ -795,6 +950,7 @@ export default function ChatPage() {
         if (error) throw error;
 
         setAuthNotice("You are signed in.");
+        setAuthPanelOpen(false);
         setConversationId(null);
         setMessages([
           {
@@ -806,7 +962,86 @@ export default function ChatPage() {
       }
     } catch (error) {
       setAuthError(
-        error instanceof Error ? error.message : "Authentication failed."
+        error instanceof Error
+          ? error.message
+          : "Authentication failed."
+      );
+    } finally {
+      setAuthSubmitting(false);
+    }
+  }
+
+  async function handleForgotPassword(
+    event: FormEvent<HTMLFormElement>
+  ) {
+    event.preventDefault();
+
+    setAuthError("");
+    setAuthNotice("");
+    setAuthSubmitting(true);
+
+    try {
+      const { error } = await supabase.auth.resetPasswordForEmail(
+        email.trim(),
+        {
+          redirectTo: `${window.location.origin}/`,
+        }
+      );
+
+      if (error) throw error;
+
+      setAuthNotice(
+        "If an account exists for this email, a password recovery link will be sent. Check your inbox."
+      );
+    } catch (error) {
+      setAuthError(
+        error instanceof Error
+          ? error.message
+          : "Unable to request a password reset."
+      );
+    } finally {
+      setAuthSubmitting(false);
+    }
+  }
+
+  async function handlePasswordReset(
+    event: FormEvent<HTMLFormElement>
+  ) {
+    event.preventDefault();
+
+    setAuthError("");
+    setAuthNotice("");
+
+    if (password.length < 6) {
+      setAuthError("Your new password must contain at least 6 characters.");
+      return;
+    }
+
+    if (password !== confirmPassword) {
+      setAuthError("Your passwords do not match.");
+      return;
+    }
+
+    setAuthSubmitting(true);
+
+    try {
+      const { error } = await supabase.auth.updateUser({
+        password,
+      });
+
+      if (error) throw error;
+
+      setPassword("");
+      setConfirmPassword("");
+      setAuthNotice("Your password has been updated successfully.");
+
+      setAuthMode("login");
+      setAuthPanelOpen(false);
+    } catch (error) {
+      setAuthError(
+        error instanceof Error
+          ? error.message
+          : "Unable to update your password."
       );
     } finally {
       setAuthSubmitting(false);
@@ -815,6 +1050,7 @@ export default function ChatPage() {
 
   async function handleLogout() {
     setAuthError("");
+
     stopLiveSession();
     stopSpeaking();
 
@@ -828,6 +1064,7 @@ export default function ChatPage() {
     setConversationId(null);
     setConversations([]);
     setInput("");
+
     setMessages([
       {
         id: "welcome",
@@ -835,6 +1072,8 @@ export default function ChatPage() {
         content: WELCOME_MESSAGE,
       },
     ]);
+
+    setAuthPanelOpen(false);
   }
 
   if (authLoading) {
@@ -848,7 +1087,30 @@ export default function ChatPage() {
     );
   }
 
-  if (!session) {
+  // Authentication screen is shown only when a guest chooses to sign in,
+  // create an account, recover a password, or reset a password.
+  if (authPanelOpen && (!session || authMode === "reset")) {
+    const isLogin = authMode === "login";
+    const isSignup = authMode === "signup";
+    const isForgot = authMode === "forgot";
+    const isReset = authMode === "reset";
+
+    const formTitle = isLogin
+      ? "Welcome back"
+      : isSignup
+        ? "Create your account"
+        : isForgot
+          ? "Forgot your password?"
+          : "Choose a new password";
+
+    const formDescription = isLogin
+      ? "Sign in to save your conversations and access your account."
+      : isSignup
+        ? "Create a JOJO account to keep your conversations."
+        : isForgot
+          ? "Enter your email address and we'll send you a recovery link."
+          : "Enter and confirm your new password.";
+
     return (
       <main className="flex min-h-screen items-center justify-center bg-[#101014] px-5 py-10 text-zinc-100">
         <div className="w-full max-w-md">
@@ -856,7 +1118,11 @@ export default function ChatPage() {
             <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-2xl bg-violet-600 text-2xl font-bold shadow-xl shadow-violet-950/40">
               J
             </div>
-            <h1 className="text-3xl font-semibold tracking-tight">JOJO</h1>
+
+            <h1 className="text-3xl font-semibold tracking-tight">
+              JOJO
+            </h1>
+
             <p className="mt-2 text-sm text-zinc-400">
               Your intelligent AI assistant
             </p>
@@ -864,91 +1130,170 @@ export default function ChatPage() {
 
           <div className="rounded-3xl border border-white/10 bg-[#19191f] p-7 shadow-2xl sm:p-9">
             <div className="mb-7">
-              <h2 className="text-xl font-semibold">
-                {authMode === "login" ? "Welcome back" : "Create your account"}
-              </h2>
-              <p className="mt-2 text-sm text-zinc-400">
-                {authMode === "login"
-                  ? "Sign in to continue your conversations."
-                  : "Get started with your JOJO account."}
+              <h2 className="text-xl font-semibold">{formTitle}</h2>
+              <p className="mt-2 text-sm leading-6 text-zinc-400">
+                {formDescription}
               </p>
             </div>
 
-            <div className="mb-6 grid grid-cols-2 rounded-xl bg-[#101014] p-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setAuthMode("login");
-                  setAuthError("");
-                  setAuthNotice("");
-                }}
-                className={`rounded-lg py-2.5 text-sm font-medium transition ${
-                  authMode === "login"
-                    ? "bg-[#303039] text-white"
-                    : "text-zinc-400 hover:text-white"
-                }`}
-              >
-                Sign in
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setAuthMode("signup");
-                  setAuthError("");
-                  setAuthNotice("");
-                }}
-                className={`rounded-lg py-2.5 text-sm font-medium transition ${
-                  authMode === "signup"
-                    ? "bg-[#303039] text-white"
-                    : "text-zinc-400 hover:text-white"
-                }`}
-              >
-                Create account
-              </button>
-            </div>
+            {(isLogin || isSignup) && (
+              <div className="mb-6 grid grid-cols-2 rounded-xl bg-[#101014] p-1">
+                <button
+                  type="button"
+                  onClick={() => openAuth("login")}
+                  className={`rounded-lg py-2.5 text-sm font-medium transition ${
+                    isLogin
+                      ? "bg-[#303039] text-white"
+                      : "text-zinc-400 hover:text-white"
+                  }`}
+                >
+                  Sign in
+                </button>
 
-            <form onSubmit={handleAuth} className="space-y-5">
-              <div>
-                <label className="mb-2 block text-sm font-medium text-zinc-300">
-                  Email address
-                </label>
-                <input
-                  type="email"
-                  required
-                  autoComplete="email"
-                  value={email}
-                  onChange={(event) => setEmail(event.target.value)}
-                  placeholder="name@example.com"
-                  className="w-full rounded-xl border border-white/10 bg-[#101014] px-4 py-3.5 text-sm text-white outline-none transition placeholder:text-zinc-600 focus:border-violet-500 focus:ring-2 focus:ring-violet-500/20"
-                />
+                <button
+                  type="button"
+                  onClick={() => openAuth("signup")}
+                  className={`rounded-lg py-2.5 text-sm font-medium transition ${
+                    isSignup
+                      ? "bg-[#303039] text-white"
+                      : "text-zinc-400 hover:text-white"
+                  }`}
+                >
+                  Create account
+                </button>
               </div>
+            )}
 
-              <div>
-                <label className="mb-2 block text-sm font-medium text-zinc-300">
-                  Password
-                </label>
-                <input
-                  type="password"
-                  required
-                  minLength={6}
-                  autoComplete={
-                    authMode === "login" ? "current-password" : "new-password"
-                  }
-                  value={password}
-                  onChange={(event) => setPassword(event.target.value)}
-                  placeholder="Enter your password"
-                  className="w-full rounded-xl border border-white/10 bg-[#101014] px-4 py-3.5 text-sm text-white outline-none transition placeholder:text-zinc-600 focus:border-violet-500 focus:ring-2 focus:ring-violet-500/20"
-                />
-              </div>
+            <form
+              onSubmit={
+                isForgot
+                  ? handleForgotPassword
+                  : isReset
+                    ? handlePasswordReset
+                    : handleAuth
+              }
+              className="space-y-5"
+            >
+              {!isReset && (
+                <div>
+                  <label className="mb-2 block text-sm font-medium text-zinc-300">
+                    Email address
+                  </label>
+
+                  <input
+                    type="email"
+                    required
+                    autoComplete="email"
+                    value={email}
+                    onChange={(event) => setEmail(event.target.value)}
+                    placeholder="name@example.com"
+                    className="w-full rounded-xl border border-white/10 bg-[#101014] px-4 py-3.5 text-sm text-white outline-none transition placeholder:text-zinc-600 focus:border-violet-500 focus:ring-2 focus:ring-violet-500/20"
+                  />
+                </div>
+              )}
+
+              {!isForgot && (
+                <div>
+                  <label className="mb-2 block text-sm font-medium text-zinc-300">
+                    {isReset ? "New password" : "Password"}
+                  </label>
+
+                  <div className="relative">
+                    <input
+                      type={showPassword ? "text" : "password"}
+                      required
+                      minLength={6}
+                      autoComplete={
+                        isLogin
+                          ? "current-password"
+                          : "new-password"
+                      }
+                      value={password}
+                      onChange={(event) =>
+                        setPassword(event.target.value)
+                      }
+                      placeholder={
+                        isReset
+                          ? "Enter your new password"
+                          : "Enter your password"
+                      }
+                      className="w-full rounded-xl border border-white/10 bg-[#101014] px-4 py-3.5 pr-20 text-sm text-white outline-none transition placeholder:text-zinc-600 focus:border-violet-500 focus:ring-2 focus:ring-violet-500/20"
+                    />
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setShowPassword((previous) => !previous)
+                      }
+                      className="absolute inset-y-0 right-3 text-xs font-medium text-violet-300 hover:text-violet-200"
+                    >
+                      {showPassword ? "Hide" : "Show"}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {isReset && (
+                <div>
+                  <label className="mb-2 block text-sm font-medium text-zinc-300">
+                    Confirm new password
+                  </label>
+
+                  <div className="relative">
+                    <input
+                      type={
+                        showConfirmPassword ? "text" : "password"
+                      }
+                      required
+                      minLength={6}
+                      autoComplete="new-password"
+                      value={confirmPassword}
+                      onChange={(event) =>
+                        setConfirmPassword(event.target.value)
+                      }
+                      placeholder="Confirm your new password"
+                      className="w-full rounded-xl border border-white/10 bg-[#101014] px-4 py-3.5 pr-20 text-sm text-white outline-none transition placeholder:text-zinc-600 focus:border-violet-500 focus:ring-2 focus:ring-violet-500/20"
+                    />
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setShowConfirmPassword((previous) => !previous)
+                      }
+                      className="absolute inset-y-0 right-3 text-xs font-medium text-violet-300 hover:text-violet-200"
+                    >
+                      {showConfirmPassword ? "Hide" : "Show"}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {isLogin && (
+                <div className="-mt-2 flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => openAuth("forgot")}
+                    className="text-xs font-medium text-violet-300 transition hover:text-violet-200"
+                  >
+                    Forgot password?
+                  </button>
+                </div>
+              )}
 
               {authError && (
-                <p className="rounded-xl border border-red-500/20 bg-red-500/10 p-3 text-sm text-red-300">
+                <p
+                  role="alert"
+                  className="rounded-xl border border-red-500/20 bg-red-500/10 p-3 text-sm text-red-300"
+                >
                   {authError}
                 </p>
               )}
 
               {authNotice && (
-                <p className="rounded-xl border border-emerald-500/20 bg-emerald-500/10 p-3 text-sm text-emerald-300">
+                <p
+                  role="status"
+                  className="rounded-xl border border-emerald-500/20 bg-emerald-500/10 p-3 text-sm leading-6 text-emerald-300"
+                >
                   {authNotice}
                 </p>
               )}
@@ -960,22 +1305,49 @@ export default function ChatPage() {
               >
                 {authSubmitting
                   ? "Please wait..."
-                  : authMode === "login"
+                  : isLogin
                     ? "Sign in to JOJO"
-                    : "Create account"}
+                    : isSignup
+                      ? "Create account"
+                      : isForgot
+                        ? "Send recovery email"
+                        : "Update password"}
               </button>
             </form>
 
-            <p className="mt-7 text-center text-xs text-zinc-500">
-              Your account is protected by secure authentication.
-            </p>
+            {(isForgot || isReset) && (
+              <button
+                type="button"
+                onClick={() => openAuth("login")}
+                className="mt-5 w-full text-center text-sm text-violet-300 transition hover:text-violet-200"
+              >
+                Back to sign in
+              </button>
+            )}
+
+            <div className="mt-7 border-t border-white/[0.07] pt-5">
+              <button
+                type="button"
+                onClick={continueAsGuest}
+                className="w-full rounded-xl border border-white/10 px-4 py-3 text-sm font-medium text-zinc-300 transition hover:bg-white/5 hover:text-white"
+              >
+                Continue as guest
+              </button>
+
+              <p className="mt-4 text-center text-xs leading-5 text-zinc-500">
+                Guest chats are temporary. Sign in to save your
+                conversations.
+              </p>
+            </div>
           </div>
         </div>
       </main>
     );
   }
 
-  const hasConversation = messages.some((message) => message.role === "user");
+  const hasConversation = messages.some(
+    (message) => message.role === "user"
+  );
 
   return (
     <div className="flex h-[100dvh] overflow-hidden bg-[#101014] text-zinc-100">
@@ -997,8 +1369,12 @@ export default function ChatPage() {
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-violet-600 text-sm font-bold">
               J
             </div>
-            <span className="text-lg font-semibold tracking-tight">JOJO</span>
+
+            <span className="text-lg font-semibold tracking-tight">
+              JOJO
+            </span>
           </div>
+
           <button
             onClick={() => setSidebarOpen(false)}
             className="rounded-lg p-2 text-zinc-400 hover:bg-white/5 md:hidden"
@@ -1020,17 +1396,20 @@ export default function ChatPage() {
 
         <div className="flex items-center justify-between px-5 pb-3 pt-2">
           <span className="text-[11px] font-semibold uppercase tracking-[0.14em] text-zinc-500">
-            Your conversations
+            {session ? "Your conversations" : "Guest session"}
           </span>
-          <button
-            type="button"
-            onClick={() => void refreshConversations()}
-            disabled={historyLoading}
-            className="text-xs text-zinc-500 transition hover:text-zinc-200 disabled:opacity-50"
-            aria-label="Refresh conversation history"
-          >
-            Refresh
-          </button>
+
+          {session && (
+            <button
+              type="button"
+              onClick={() => void refreshConversations()}
+              disabled={historyLoading}
+              className="text-xs text-zinc-500 transition hover:text-zinc-200 disabled:opacity-50"
+              aria-label="Refresh conversation history"
+            >
+              Refresh
+            </button>
+          )}
         </div>
 
         {historyError && (
@@ -1040,11 +1419,30 @@ export default function ChatPage() {
         )}
 
         <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
-          {historyLoading && (
-            <p className="px-3 py-2 text-xs text-zinc-500">Loading conversation...</p>
+          {session && historyLoading && (
+            <p className="px-3 py-2 text-xs text-zinc-500">
+              Loading conversation...
+            </p>
           )}
 
-          {!historyLoading && conversations.length === 0 && (
+          {!session && (
+            <div className="mx-2 rounded-xl border border-white/[0.07] bg-white/[0.03] p-3">
+              <p className="text-xs leading-5 text-zinc-400">
+                You're chatting as a guest. Your conversations won't
+                be saved.
+              </p>
+
+              <button
+                type="button"
+                onClick={() => openAuth("signup")}
+                className="mt-3 text-xs font-semibold text-violet-300 hover:text-violet-200"
+              >
+                Create an account →
+              </button>
+            </div>
+          )}
+
+          {session && !historyLoading && conversations.length === 0 && (
             <p className="px-3 py-2 text-xs leading-5 text-zinc-500">
               Your saved conversations will appear here.
             </p>
@@ -1070,11 +1468,16 @@ export default function ChatPage() {
                   <span className="mr-2 text-zinc-500">◈</span>
                   {conversation.title || "New conversation"}
                 </button>
+
                 <button
                   type="button"
-                  onClick={() => void deleteConversation(conversation.id)}
+                  onClick={() =>
+                    void deleteConversation(conversation.id)
+                  }
                   disabled={loading || historyLoading}
-                  aria-label={`Delete ${conversation.title || "conversation"}`}
+                  aria-label={`Delete ${
+                    conversation.title || "conversation"
+                  }`}
                   title="Delete conversation"
                   className="mr-1 rounded-lg px-2 py-1.5 text-xs text-zinc-500 opacity-100 transition hover:bg-red-500/10 hover:text-red-300 sm:opacity-0 sm:group-hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-30"
                 >
@@ -1088,22 +1491,35 @@ export default function ChatPage() {
         <div className="mt-auto border-t border-white/[0.07] p-3">
           <div className="mb-3 flex items-center gap-3 rounded-xl px-3 py-3">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-zinc-700 text-sm font-semibold">
-              {(session.user.email || "U").charAt(0).toUpperCase()}
+              {(session?.user.email || "G").charAt(0).toUpperCase()}
             </div>
+
             <div className="min-w-0 flex-1">
               <p className="truncate text-sm font-medium text-zinc-200">
-                {session.user.email}
+                {session?.user.email || "Guest"}
               </p>
-              <p className="mt-0.5 text-xs text-zinc-500">JOJO account</p>
+
+              <p className="mt-0.5 text-xs text-zinc-500">
+                {session ? "JOJO account" : "Guest mode · Not saved"}
+              </p>
             </div>
           </div>
 
-          <button
-            onClick={handleLogout}
-            className="w-full rounded-xl px-3 py-2.5 text-left text-sm text-zinc-400 transition hover:bg-white/5 hover:text-white"
-          >
-            ↪ Sign out
-          </button>
+          {session ? (
+            <button
+              onClick={() => void handleLogout()}
+              className="w-full rounded-xl px-3 py-2.5 text-left text-sm text-zinc-400 transition hover:bg-white/5 hover:text-white"
+            >
+              ↪ Sign out
+            </button>
+          ) : (
+            <button
+              onClick={() => openAuth("login")}
+              className="w-full rounded-xl bg-violet-600 px-3 py-2.5 text-left text-sm font-medium text-white transition hover:bg-violet-500"
+            >
+              ↪ Sign in
+            </button>
+          )}
         </div>
       </aside>
 
@@ -1117,10 +1533,12 @@ export default function ChatPage() {
             >
               ☰
             </button>
+
             <div>
               <h1 className="text-sm font-semibold text-zinc-100">
                 JOJO Assistant
               </h1>
+
               <p className="text-xs text-zinc-500">
                 Intelligent assistance for your work and ideas
               </p>
@@ -1128,19 +1546,34 @@ export default function ChatPage() {
           </div>
 
           <div className="flex items-center gap-2">
-            <button
-              onClick={() => {
-                if (voiceEnabled) stopSpeaking();
-                setVoiceEnabled((previous) => !previous);
-              }}
-              className={`rounded-lg border px-3 py-2 text-xs font-medium transition ${
-                voiceEnabled
-                  ? "border-violet-500/30 bg-violet-500/10 text-violet-200"
-                  : "border-white/10 text-zinc-400 hover:bg-white/5"
-              }`}
-            >
-              {voiceEnabled ? "Voice on" : "Voice off"}
-            </button>
+            {session ? (
+              <button
+                onClick={() => {
+                  if (voiceEnabled) stopSpeaking();
+                  setVoiceEnabled((previous) => !previous);
+                }}
+                className={`rounded-lg border px-3 py-2 text-xs font-medium transition ${
+                  voiceEnabled
+                    ? "border-violet-500/30 bg-violet-500/10 text-violet-200"
+                    : "border-white/10 text-zinc-400 hover:bg-white/5"
+                }`}
+              >
+                {voiceEnabled ? "Voice on" : "Voice off"}
+              </button>
+            ) : (
+              <>
+                <span className="hidden text-xs text-zinc-500 sm:inline">
+                  Guest mode
+                </span>
+
+                <button
+                  onClick={() => openAuth("login")}
+                  className="rounded-lg border border-white/10 px-3 py-2 text-xs font-medium text-zinc-200 transition hover:bg-white/5"
+                >
+                  Sign in
+                </button>
+              </>
+            )}
           </div>
         </header>
 
@@ -1157,8 +1590,8 @@ export default function ChatPage() {
                 </h2>
 
                 <p className="mt-4 max-w-lg text-sm leading-7 text-zinc-400">
-                  Ask a question, explore an idea, write something, or work
-                  through a challenge. Let's get started.
+                  Ask a question, explore an idea, write something, or
+                  work through a challenge. Let's get started.
                 </p>
 
                 <div className="mt-9 grid w-full max-w-2xl grid-cols-1 gap-3 sm:grid-cols-2">
@@ -1166,12 +1599,15 @@ export default function ChatPage() {
                     {
                       title: "Learn something new",
                       description: "Understand a topic step by step.",
-                      prompt: "Help me understand a new topic step by step.",
+                      prompt:
+                        "Help me understand a new topic step by step.",
                     },
                     {
                       title: "Write and create",
-                      description: "Develop ideas and improve your writing.",
-                      prompt: "Help me develop and improve a piece of writing.",
+                      description:
+                        "Develop ideas and improve your writing.",
+                      prompt:
+                        "Help me develop and improve a piece of writing.",
                     },
                     {
                       title: "Solve a problem",
@@ -1180,8 +1616,10 @@ export default function ChatPage() {
                     },
                     {
                       title: "Build something",
-                      description: "Plan a project or explore an idea.",
-                      prompt: "Help me plan and build a software project.",
+                      description:
+                        "Plan a project or explore an idea.",
+                      prompt:
+                        "Help me plan and build a software project.",
                     },
                   ].map((item) => (
                     <button
@@ -1192,12 +1630,26 @@ export default function ChatPage() {
                       <p className="text-sm font-medium text-zinc-200">
                         {item.title}
                       </p>
+
                       <p className="mt-1.5 text-xs leading-5 text-zinc-500">
                         {item.description}
                       </p>
                     </button>
                   ))}
                 </div>
+
+                {!session && (
+                  <p className="mt-7 text-xs text-zinc-500">
+                    You're using JOJO as a guest.{" "}
+                    <button
+                      onClick={() => openAuth("signup")}
+                      className="font-medium text-violet-300 hover:text-violet-200"
+                    >
+                      Create an account
+                    </button>{" "}
+                    to save your conversations.
+                  </p>
+                )}
               </div>
             )}
 
@@ -1244,21 +1696,28 @@ export default function ChatPage() {
                               onClick={() => void copyMessage(message)}
                               className="rounded-lg px-2.5 py-1.5 text-xs text-zinc-500 transition hover:bg-white/5 hover:text-zinc-200"
                             >
-                              {copiedId === message.id ? "Copied" : "Copy"}
+                              {copiedId === message.id
+                                ? "Copied"
+                                : "Copy"}
                             </button>
-                            <button
-                              onClick={() =>
-                                speakingId === message.id
-                                  ? stopSpeaking()
-                                  : void playElevenLabsSpeech(
-                                      message.content,
-                                      message.id
-                                    )
-                              }
-                              className="rounded-lg px-2.5 py-1.5 text-xs text-zinc-500 transition hover:bg-white/5 hover:text-zinc-200"
-                            >
-                              {speakingId === message.id ? "Stop audio" : "Listen"}
-                            </button>
+
+                            {session && (
+                              <button
+                                onClick={() =>
+                                  speakingId === message.id
+                                    ? stopSpeaking()
+                                    : void playElevenLabsSpeech(
+                                        message.content,
+                                        message.id
+                                      )
+                                }
+                                className="rounded-lg px-2.5 py-1.5 text-xs text-zinc-500 transition hover:bg-white/5 hover:text-zinc-200"
+                              >
+                                {speakingId === message.id
+                                  ? "Stop audio"
+                                  : "Listen"}
+                              </button>
+                            )}
                           </div>
                         )}
                       </div>
@@ -1313,28 +1772,31 @@ export default function ChatPage() {
 
               <div className="flex items-center justify-between px-2 pb-1">
                 <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={toggleLiveSession}
-                    disabled={loading && !liveMode}
-                    className={`rounded-xl px-3 py-2 text-xs font-medium transition ${
-                      liveMode
-                        ? "bg-red-500/15 text-red-300 hover:bg-red-500/25"
-                        : "text-zinc-400 hover:bg-white/5 hover:text-zinc-200"
-                    }`}
-                  >
-                    {isListening
-                      ? "● Listening"
-                      : liveMode
-                        ? "End voice"
-                        : "Voice"}
-                  </button>
+                  {session && (
+                    <button
+                      type="button"
+                      onClick={toggleLiveSession}
+                      disabled={loading && !liveMode}
+                      className={`rounded-xl px-3 py-2 text-xs font-medium transition ${
+                        liveMode
+                          ? "bg-red-500/15 text-red-300 hover:bg-red-500/25"
+                          : "text-zinc-400 hover:bg-white/5 hover:text-zinc-200"
+                      }`}
+                    >
+                      {isListening
+                        ? "● Listening"
+                        : liveMode
+                          ? "End voice"
+                          : "Voice"}
+                    </button>
+                  )}
 
                   {speakingId && (
                     <button
                       type="button"
                       onClick={() => {
                         stopSpeaking();
+
                         if (liveModeRef.current) {
                           void startLiveMicrophone();
                         }
@@ -1359,18 +1821,23 @@ export default function ChatPage() {
 
             <p className="mt-3 text-center text-[11px] text-zinc-600">
               JOJO can make mistakes. Verify important information.
+              {!session && " Guest conversations are not saved."}
             </p>
 
-            {liveMode && (
+            {liveMode && session && (
               <div className="mt-2 flex items-center justify-center gap-2 text-xs text-violet-300">
                 <span
                   className={`h-2 w-2 rounded-full ${
-                    isListening ? "animate-pulse bg-red-400" : "bg-violet-400"
+                    isListening
+                      ? "animate-pulse bg-red-400"
+                      : "bg-violet-400"
                   }`}
                 />
+
                 {isListening
                   ? "Listening for your voice"
                   : "Voice conversation is active"}
+
                 <button
                   onClick={stopLiveSessionAndVoice}
                   className="ml-2 text-zinc-500 hover:text-white"

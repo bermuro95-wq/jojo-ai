@@ -1,5 +1,5 @@
 
-"""JOJO Gemini-only chat API with real-time streaming and Supabase persistence."""
+"""JOJO Gemini chat API with guest access and authenticated persistence."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from app.core.auth import AuthenticatedUser, get_current_user
+from app.core.auth import AuthenticatedUser, get_optional_user
 from app.services.supabase import supabase
 from app.services.unified_intelligence import (
     UnifiedIntelligenceError,
@@ -104,7 +104,7 @@ class ChatRequest(BaseModel):
 
 class ChatResponse(BaseModel):
     id: str
-    conversation_id: str
+    conversation_id: str | None = None
     message: ChatMessage
     model: str = "jojo-gemini"
     created_at: str
@@ -210,13 +210,17 @@ async def _save_message(
 
 async def _persist_streamed_assistant(
     *,
-    conversation_id: str,
-    user_id: str,
+    conversation_id: str | None,
+    user_id: str | None,
     content: str,
-    current: AuthenticatedUser,
+    current: AuthenticatedUser | None,
 ) -> tuple[str, str]:
     assistant_id = str(uuid4())
     created_at = datetime.now(timezone.utc).isoformat()
+
+    # Guest responses are deliberately never persisted.
+    if current is None or conversation_id is None or user_id is None:
+        return assistant_id, created_at
 
     try:
         row = await _save_message(
@@ -244,20 +248,24 @@ async def _stream_gemini_response(
     messages: list[ChatMessage],
     max_tokens: int,
     temperature: float,
-    conversation_id: str,
-    user_id: str,
-    current: AuthenticatedUser,
+    conversation_id: str | None,
+    user_id: str | None,
+    current: AuthenticatedUser | None,
 ):
-    """Stream Gemini text chunks directly to the client."""
+    """Stream Gemini responses, persisting only authenticated conversations."""
 
     started = time.perf_counter()
     generated_parts: list[str] = []
 
-    yield _sse({
+    meta_event = {
         "type": "meta",
-        "conversation_id": conversation_id,
         "model": "jojo-gemini",
-    })
+    }
+
+    if conversation_id is not None:
+        meta_event["conversation_id"] = conversation_id
+
+    yield _sse(meta_event)
 
     try:
         async for chunk in unified_intelligence.stream_reply(
@@ -271,8 +279,6 @@ async def _stream_gemini_response(
 
             generated_parts.append(chunk)
 
-            # Deliver each chunk immediately instead of waiting
-            # for Gemini to finish generating the entire response.
             yield _sse({
                 "type": "token",
                 "text": chunk,
@@ -293,21 +299,26 @@ async def _stream_gemini_response(
         )
 
         logger.info(
-            "JOJO Gemini streaming completed in %.3fs.",
+            "JOJO Gemini streaming completed in %.3fs. Authenticated=%s",
             time.perf_counter() - started,
+            current is not None,
         )
 
-        yield _sse({
+        done_event = {
             "type": "done",
             "id": assistant_id,
-            "conversation_id": conversation_id,
             "message": {
                 "role": "assistant",
                 "content": generated_text,
             },
             "model": "jojo-gemini",
             "created_at": created_at,
-        })
+        }
+
+        if conversation_id is not None:
+            done_event["conversation_id"] = conversation_id
+
+        yield _sse(done_event)
 
     except UnifiedIntelligenceError:
         logger.exception("JOJO Gemini streaming failed.")
@@ -339,9 +350,9 @@ async def _stream_gemini_response(
 )
 async def chat(
     request: ChatRequest,
-    current: AuthenticatedUser = Depends(get_current_user),
+    current: AuthenticatedUser | None = Depends(get_optional_user),
 ):
-    """Generate and persist a Gemini-powered JOJO response."""
+    """Generate a JOJO response for guests or authenticated users."""
 
     request_started = time.perf_counter()
 
@@ -370,23 +381,33 @@ async def chat(
             detail="No valid conversation messages were provided.",
         )
 
-    user_id = current.user["id"]
-    latest_user_message = user_messages[-1].content
+    # Guests cannot access or attach themselves to saved conversations.
+    if current is None and request.conversation_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Sign in to access saved conversations.",
+        )
 
-    conversation_id = await _get_or_create_conversation(
-        conversation_id=request.conversation_id,
-        current=current,
-        first_message=latest_user_message,
-    )
+    user_id: str | None = None
+    conversation_id: str | None = None
 
-    await _save_message(
-        conversation_id=conversation_id,
-        user_id=user_id,
-        role="user",
-        content=latest_user_message,
-        model_version=None,
-        current=current,
-    )
+    if current is not None:
+        user_id = current.user["id"]
+
+        conversation_id = await _get_or_create_conversation(
+            conversation_id=request.conversation_id,
+            current=current,
+            first_message=user_messages[-1].content,
+        )
+
+        await _save_message(
+            conversation_id=conversation_id,
+            user_id=user_id,
+            role="user",
+            content=user_messages[-1].content,
+            model_version=None,
+            current=current,
+        )
 
     if request.stream:
         response_stream = _stream_gemini_response(
@@ -446,30 +467,34 @@ async def chat(
 
     generation_time = time.perf_counter() - generation_started
 
-    assistant_row = await _save_message(
-        conversation_id=conversation_id,
-        user_id=user_id,
-        role="assistant",
-        content=generated_text,
-        model_version="jojo-gemini",
-        current=current,
-    )
+    assistant_id = str(uuid4())
+    created_at = datetime.now(timezone.utc).isoformat()
+
+    # Persist the assistant response only for authenticated users.
+    if current is not None and conversation_id is not None and user_id is not None:
+        assistant_row = await _save_message(
+            conversation_id=conversation_id,
+            user_id=user_id,
+            role="assistant",
+            content=generated_text,
+            model_version="jojo-gemini",
+            current=current,
+        )
+
+        assistant_id = str(assistant_row.get("id") or assistant_id)
+        created_at = assistant_row.get("created_at") or created_at
 
     total_time = time.perf_counter() - request_started
 
     logger.info(
-        "JOJO Gemini chat completed: generation=%.3fs total=%.3fs",
+        "JOJO Gemini chat completed: generation=%.3fs total=%.3fs authenticated=%s",
         generation_time,
         total_time,
-    )
-
-    created_at = (
-        assistant_row.get("created_at")
-        or datetime.now(timezone.utc).isoformat()
+        current is not None,
     )
 
     return ChatResponse(
-        id=str(assistant_row.get("id") or uuid4()),
+        id=assistant_id,
         conversation_id=conversation_id,
         message=ChatMessage(
             role="assistant",
