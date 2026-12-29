@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useRef, useEffect, useCallback } from "react";
+import Image from "next/image";
 import type { FormEvent } from "react";
 import type { Session } from "@supabase/supabase-js";
 import {
@@ -1115,9 +1116,16 @@ export default function ChatPage() {
       <main className="flex min-h-screen items-center justify-center bg-[#101014] px-5 py-10 text-zinc-100">
         <div className="w-full max-w-md">
           <div className="mb-10 text-center">
-            <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-2xl bg-violet-600 text-2xl font-bold shadow-xl shadow-violet-950/40">
-              J
-            </div>
+           <div className="mx-auto mb-5 relative h-20 w-20 overflow-hidden rounded-2xl shadow-xl shadow-violet-950/40">
+  <Image
+    src="/jojo-logo.png"
+    alt="JOJO AI logo"
+    fill
+    priority
+    sizes="80px"
+    className="object-contain"
+  />
+</div>
 
             <h1 className="text-3xl font-semibold tracking-tight">
               JOJO
@@ -1366,9 +1374,15 @@ export default function ChatPage() {
       >
         <div className="flex h-[68px] items-center justify-between px-5">
           <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-violet-600 text-sm font-bold">
-              J
-            </div>
+            <div className="relative h-10 w-10 shrink-0 overflow-hidden rounded-xl">
+  <Image
+    src="/jojo-logo.png"
+    alt="JOJO AI logo"
+    fill
+    sizes="40px"
+    className="object-contain"
+  />
+</div>
 
             <span className="text-lg font-semibold tracking-tight">
               JOJO
@@ -1579,11 +1593,18 @@ export default function ChatPage() {
 
         <main className="flex-1 overflow-y-auto">
           <div className="mx-auto flex min-h-full w-full max-w-4xl flex-col px-4 pb-8 pt-8 sm:px-7">
-            {!hasConversation && (
-              <div className="flex flex-1 flex-col items-center justify-center pb-16 text-center">
-                <div className="mb-7 flex h-16 w-16 items-center justify-center rounded-[22px] bg-violet-600 text-2xl font-bold shadow-xl shadow-violet-950/30">
-                  J
-                </div>
+           {!hasConversation && (
+  <div className="flex flex-1 flex-col items-center justify-center pb-16 text-center">
+    <div className="relative mb-7 h-24 w-24 shrink-0 overflow-hidden">
+  <Image
+    src="/jojo-logo.png"
+    alt="JOJO AI robot"
+    fill
+    priority
+    sizes="96px"
+    className="object-contain"
+  />
+</div>
 
                 <h2 className="text-3xl font-semibold tracking-tight text-white sm:text-4xl">
                   How can I help you today?
@@ -1666,9 +1687,15 @@ export default function ChatPage() {
                     </div>
                   ) : (
                     <div className="flex gap-3 sm:gap-4">
-                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-violet-600 text-xs font-bold text-white">
-                        J
-                      </div>
+                     <div className="relative h-9 w-9 shrink-0 overflow-hidden rounded-xl">
+  <Image
+    src="/jojo-logo.png"
+    alt="JOJO AI"
+    fill
+    sizes="36px"
+    className="object-contain"
+  />
+</div>
 
                       <div className="min-w-0 flex-1 pt-1">
                         <p className="mb-2 text-xs font-semibold text-zinc-300">
